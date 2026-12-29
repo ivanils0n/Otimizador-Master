@@ -520,6 +520,7 @@ class Painel : Form
     public List<float> Quadros = new List<float>();
     public int Canto; // 0 a 3: esquerda/direita em cima, esquerda/direita embaixo
     public Action AoAtalho;
+    public readonly Form Dona = new Form { ShowInTaskbar = false }; // Owner fica nulo se ela for fechada antes
     bool atalho;
 
     public Painel()
@@ -533,7 +534,11 @@ class Painel : Form
         DoubleBuffered = true;
         AccessibleName = "Monitoramento no jogo";
         // Com uma janela dona invisível, o Windows não confunde o painel com a janela principal do programa.
-        Owner = new Form { ShowInTaskbar = false };
+        Owner = Dona;
+        // Um pedido para fechar vindo de outro programa chega a todas as janelas; estas duas só somem junto com a principal. Desligar o PC não é impedido.
+        FormClosingEventHandler ficar = (s, e) => e.Cancel = e.CloseReason != CloseReason.WindowsShutDown;
+        Dona.FormClosing += ficar;
+        FormClosing += ficar;
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -698,7 +703,7 @@ class Monitoramento
         relogio.Tick += async (s, e) => await Ler();
         rapido.Tick += (s, e) => LerQuadros();
         Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; // o painel não engasga com o processador cheio
-        janela.FormClosed += (s, e) => { relogio.Dispose(); rapido.Dispose(); Painel.Owner.Dispose(); Painel.Dispose(); };
+        janela.FormClosed += (s, e) => { relogio.Dispose(); rapido.Dispose(); Painel.Dona.Dispose(); Painel.Dispose(); };
         carregando = false;
         Aplicar();
     }

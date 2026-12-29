@@ -983,5 +983,17 @@ static class Teste
             var l = abas.TabPages[i].Controls.OfType<ListView>().Single();
             Verificar(l.Columns.Cast<ColumnHeader>().Sum(c => c.Width) <= l.ClientSize.Width, "colunas cabem em " + abas.TabPages[i].Text);
         }
+        // Outro programa pede para fechar as janelas auxiliares; depois, o "Sair" do ícone, com a janela escondida.
+        j.Monitor.Painel.Dona.CreateControl();
+        PostMessageW(j.Monitor.Painel.Dona.Handle, 0x10, IntPtr.Zero, IntPtr.Zero);
+        PostMessageW(j.Monitor.Painel.Handle, 0x10, IntPtr.Zero, IntPtr.Zero);
+        bombear();
+        Verificar(!j.Monitor.Painel.IsDisposed && j.Monitor.Painel.Owner != null, "o painel do monitoramento não fecha sozinho");
+        j.Monitor.Painel.Dona.Dispose(); // como se tivesse sumido antes
+        while (j.Ocupado() != null) bombear();
+        j.Hide();
+        j.MontarMenuBandeja();
+        j.Bandeja.ContextMenuStrip.Items.Cast<ToolStripItem>().Last().PerformClick();
+        Verificar(j.IsDisposed, "Sair fecha o programa");
     }
 }
