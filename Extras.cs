@@ -352,6 +352,9 @@ function LimparPasta($d){
         return itens.Where(i => i.Comando != "").ToList();
     }
 
+    // Para o ícone perto do relógio. O cache gráfico fica de fora: sem ele, o jogo engasga.
+    public static bool CacheOuTemporario(string nome) { return Regex.IsMatch(nome, "^(Temporários|Cache) ") && !nome.StartsWith("Cache gráfico"); }
+
     static long EspacoLivre()
     {
         return new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory)).AvailableFreeSpace;
@@ -384,11 +387,12 @@ function LimparPasta($d){
         using (var eu = Process.GetCurrentProcess()) EmptyWorkingSet(eu.Handle);
     }
 
-    static string LimparRam()
+    static string LimparRam() { return LimparRam(new string[0]); }
+    static string LimparRam(string[] jogos)
     {
         string antes = Memoria();
-        // Programas de áudio e rede ficam de fora para o som não falhar.
-        foreach (var p in Processos(null).Where(p => !Essencial(p.ProcessName))) try { EmptyWorkingSet(p.Handle); } catch { } // processo protegido ou encerrado
+        // Programas de áudio e rede ficam de fora para o som não falhar; o jogo aberto, para não engasgar.
+        foreach (var p in Processos(null).Where(p => !Essencial(p.ProcessName) && !jogos.Contains(p.ProcessName))) try { EmptyWorkingSet(p.Handle); } catch { } // processo protegido ou encerrado
         return "Antes: " + antes + "\nDepois: " + Memoria();
     }
 

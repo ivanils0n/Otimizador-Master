@@ -236,7 +236,73 @@ static partial class Sistema
             Nome = "Microsoft Edge", Status = "Com cuidado", Detalhe = "Programa; o WebView2, usado por outros apps, é mantido", Acao = DesinstalarEdge,
             Extra = "tenha outro navegador. Widgets podem falhar e uma atualização pode trazê-lo de volta. Favoritos e senhas ficam no PC"
         });
+        apps.InsertRange(2, new[] {
+            Programas(RegistryHive.LocalMachine, RegistryView.Registry64, Base + @"\Uninstall"),
+            Programas(RegistryHive.LocalMachine, RegistryView.Registry32, Base + @"\Uninstall"),
+            Programas(RegistryHive.CurrentUser, RegistryView.Default, Base + @"\Uninstall")
+        }.SelectMany(p => p).OrderBy(i => i.Nome));
         return apps;
+    }
+
+    // Programas comuns, com as mesmas regras da tela de aplicativos do Windows para o que fica escondido.
+    public static List<Item> Programas(RegistryHive raiz, RegistryView visao, string chave)
+    {
+        var itens = new List<Item>();
+        using (var b = RegistryKey.OpenBaseKey(raiz, visao))
+        using (var lista = b.OpenSubKey(chave))
+            foreach (var sub in lista == null ? new string[0] : lista.GetSubKeyNames())
+                using (var k = lista.OpenSubKey(sub))
+                {
+                    if (k == null) continue; // removido durante a leitura
+                    Func<string, string> ler = v => Convert.ToString(k.GetValue(v)).Trim();
+                    string nome = ler("DisplayName"), comando = ler("UninstallString"), caminho = chave + "\\" + sub;
+                    if (nome == "" || comando == "" || ler("SystemComponent") == "1" || ler("NoRemove") == "1" || ler("ParentKeyName") != "" || nome.StartsWith("Microsoft Edge")) continue; // o Edge tem linha própria
+                    bool cuidado = Essencial(nome) || Regex.IsMatch(nome, @"driver|chipset|redistributable|runtime|\.NET|PawnIO|Compatibility Fix", RegexOptions.IgnoreCase);
+                    long kb;
+                    long.TryParse(ler("EstimatedSize"), out kb);
+                    itens.Add(new Item
+                    {
+                        Nome = nome, Chave = raiz + "|" + visao + "|" + sub, Status = cuidado ? "Com cuidado" : "",
+                        Detalhe = string.Join(", ", new[] { "Programa", ler("Publisher"), kb >= 1024 ? (kb >> 10) + " MB" : "" }.Where(t => t != "")),
+                        Extra = cuidado ? "o PC ou outros programas podem depender dele" : "",
+                        Acao = () => DesinstalarPrograma(nome, comando, () =>
+                        {
+                            using (var b2 = RegistryKey.OpenBaseKey(raiz, visao))
+                            using (var k2 = b2.OpenSubKey(caminho)) return k2 != null;
+                        })
+                    });
+                }
+        return itens;
+    }
+
+    // Programa e parâmetros do desinstalador. O MSI muitas vezes registra /I, que abre "alterar ou reparar"; /X remove.
+    public static string[] LinhaDesinstalar(string comando)
+    {
+        var l = SepararLinha(comando);
+        if (Regex.IsMatch(l[0], @"(^|\\)msiexec(\.exe)?$", RegexOptions.IgnoreCase)) l[1] = Regex.Replace(l[1], @"^/I\s*(?=\{)", "/X", RegexOptions.IgnoreCase);
+        return l;
+    }
+
+    // Abre o desinstalador do próprio programa e espera, porque dois ao mesmo tempo se atrapalham.
+    static string DesinstalarPrograma(string nome, string comando, Func<bool> instalado)
+    {
+        if (!instalado()) return null;
+        var linha = LinhaDesinstalar(comando);
+        using (var p = Process.Start(new ProcessStartInfo(linha[0], linha[1]) { UseShellExecute = true })) // pelo Windows, que pede administrador se o desinstalador precisar
+        {
+            if (linha[1].Contains("://")) return nome + ": termine na janela que abriu."; // jogo de loja (Steam): quem remove é a loja, que continua aberta
+            // Muitos se copiam para a pasta temporária e encerram: vale o conjunto de processos, não só o primeiro.
+            // shortcut: espera até 10 minutos; se um desinstalador demorar mais, a lista volta a ficar livre com ele aberto.
+            var ids = new HashSet<int>();
+            if (p != null) ids.Add(p.Id);
+            for (var relogio = Stopwatch.StartNew(); instalado() && relogio.Elapsed.TotalMinutes < 10; Thread.Sleep(500))
+            {
+                ids = ComAuxiliares(ids);
+                if (!FotoProcessos().Any(e => ids.Contains(e.Id))) break;
+            }
+        }
+        for (int i = 0; i < 6 && instalado(); i++) Thread.Sleep(500); // o registro pode sair logo depois da janela
+        return instalado() ? nome + ": continua instalado. Você cancelou ou o desinstalador ainda está aberto." : null;
     }
 
     static Item NaoInstalado(string nome) { return new Item { Nome = nome, Status = "Não instalado", Detalhe = "Nada a fazer", Acao = () => nome + ": não está instalado neste Windows." }; }
@@ -455,6 +521,12 @@ class Janela : Form
         + "⚠ Salve tudo antes: os outros programas, menos os marcados abaixo, são fechados à força.\n"
         + "Para sair: Alt+Tab até o Otimizador e \"Encerrar Modo Turbo\". Se a tela não voltar, reinicie o PC." };
     string avisoJogo = "";
+    public readonly NotifyIcon Bandeja = new NotifyIcon { Text = "Otimizador", ContextMenuStrip = new ContextMenuStrip() };
+    readonly Pagina paginaTurbo, paginaLimpeza;
+    bool saindo, avisouBandeja;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegisterWindowMessageW(string nome);
+    public static readonly int PedidoAbrir = RegisterWindowMessageW("OtimizadorAbrir"); // enviado por quem abre o programa pela segunda vez
     public readonly Monitoramento Monitor;
     public bool LerPontosAoAbrir = true; // os testes desligam, para não pedir administrador
     public readonly Func<Func<Task<string>>, Task> prepararTurbo; // bloqueia o botão enquanto a tarefa roda e mostra o resultado
@@ -504,6 +576,16 @@ class Janela : Form
         {
             // Desligar ou reiniciar o PC nunca é impedido.
             if (e.CloseReason == CloseReason.WindowsShutDown) { Sistema.EncerrarModoJogo(); return; }
+            // O X só esconde: o programa continua perto do relógio. Sem a barra de tarefas não haveria ícone para voltar.
+            if (e.CloseReason == CloseReason.UserClosing && !saindo && !Sistema.ModoJogo && Sistema.AreaDeTrabalhoAberta)
+            {
+                e.Cancel = true;
+                Hide();
+                Sistema.Enxugar();
+                if (!avisouBandeja) Bandeja.ShowBalloonTip(5000, "Otimizador", "Continua aberto aqui, perto do relógio. Para fechar, clique com o botão direito e escolha \"Sair\".", ToolTipIcon.Info);
+                avisouBandeja = true;
+                return;
+            }
             string ocupado = Ocupado(); // fechar no meio deixaria tudo pela metade
             if (!Sistema.ModoJogo && ocupado == null) return;
             e.Cancel = true;
@@ -522,6 +604,7 @@ class Janela : Form
 
         var modo = Aba("Jogo e turbo", "Deixe o PC livre para o jogo. Marque o que deve continuar aberto; o resto é fechado, e de novo se tentar voltar.", new[] { "Continua aberto", "Memória", "CPU", "Situação" }, null, Sistema.ListaTurbo, null, null);
         modo.Intervalo = 5;
+        paginaTurbo = modo;
         Lembrar(modo, "excecoes.txt");
         modo.Lista.Parent.Controls.Add(controles);
         modo.Lista.Parent.Controls.SetChildIndex(controles, modo.Lista.Parent.Controls.IndexOf(modo.Rodape) + 1); // logo abaixo do título
@@ -554,9 +637,10 @@ class Janela : Form
         larguras = new[] { 2.6, 0.95, 1.05, 2, 2.2, 2.4 };
         for (int i = 0; i < larguras.Length; i++) partidas.Lista.Columns[i].Width = (int)(DeviceDpi * larguras[i]);
         Quadro(partidas, "Detalhes do item", Sistema.ResumoPartidas, i => i.Exame);
-        var apps = Aba("Desinstalar apps", "Remova apps da Loja que você não usa.", new[] { "Nome", "Sugestão", "Pacote" }, "Desinstalar marcados", Sistema.Apps,
-            "Os dados destes apps serão apagados. Desinstalar?", itens => Sistema.Erros(itens.Select(Sistema.Desinstalar)));
-        apps.Botao("Outros programas...", () => Process.Start("ms-settings:appsfeatures"));
+        var apps = Aba("Desinstalar apps", "Remova programas e apps da Loja que você não usa.", new[] { "Nome", "Sugestão", "Detalhes" }, "Desinstalar marcados", Sistema.Apps,
+            "Apps da Loja: são removidos na hora, com os dados.\nProgramas: abre o desinstalador de cada um, um por vez.\n\nDesinstalar?", itens => Sistema.Erros(itens.Select(Sistema.Desinstalar)));
+        apps.Andamento = "Desinstalando, aguarde...\nSe abrir uma janela, termine nela.";
+        apps.Botao("Abrir a lista do Windows...", () => Process.Start("ms-settings:appsfeatures"));
         Aba("Recursos do Windows", "Desative o que não usa. Dá para reativar quando quiser.", new[] { "Nome", "Status", "Ganho", "O que muda" }, "Ativar/desativar marcados", Sistema.Recursos,
             null, itens => { Sistema.InverterRecursos(itens); return Sistema.Conferir(itens, Sistema.Recursos()); }).Intervalo = 5;
         var politicas = Aba("Políticas", "Ajustes avançados. Clique em uma linha para ver os detalhes.", new[] { "Nome", "Status", "Neste Windows", "Ganho", "Risco" }, "Ativar/desativar marcados", Sistema.PoliticasET,
@@ -567,6 +651,7 @@ class Janela : Form
         Quadro(politicas, "Detalhes da política", Sistema.ResumoPoliticas, i => i.Exame);
         var limpeza = Aba("Limpeza", "Apague arquivos que só ocupam espaço.", new[] { "Nome", "Tamanho", "Observação" }, "Limpar marcados", Sistema.Limpeza,
             "Os arquivos são apagados de vez, sem Lixeira. Limpar?", Sistema.Limpar);
+        paginaLimpeza = limpeza;
         limpeza.Intervalo = 60; // percorre pastas inteiras: é a leitura mais cara
         limpeza.Andamento = "Limpando, aguarde...\nVocê pode usar as outras telas.";
         Aba("⚠ Zona de risco", "Pode afetar a segurança do PC. Leia o risco antes de aplicar.", new[] { "Nome", "Status", "Ganho", "Risco" }, "Aplicar marcados", Sistema.Risco,
@@ -654,6 +739,7 @@ class Janela : Form
         MostrarEnergia();
         MostrarMemoria();
         if (Sistema.TurboLigado) abas.SelectedTab = (TabPage)modo.Lista.Parent; // o botão de encerrar está lá
+        MontarBandeja();
         Resize += (s, e) => { if (WindowState == FormWindowState.Minimized) Sistema.Enxugar(); };
         // Telas caras de ler (abrem o PowerShell) só se atualizam quando você volta para o programa.
         // Sem tela selecionada: a janela ganha o foco antes de as telas existirem.
@@ -668,7 +754,7 @@ class Janela : Form
             var p = atual();
             if (p != null && turbo.Enabled && WindowState != FormWindowState.Minimized && p.Intervalo > 0 && p.Idade >= p.Intervalo) { var t = p.Renovar(); }
             Sistema.VigiarReabertos();
-            if (!Sistema.ModoJogo) return;
+            if (!Sistema.ModoJogo) { Sistema.NotarTelaCheia(); return; }
             // Falha aqui (ex.: antivírus) não pode abrir um aviso sobre o jogo a cada volta.
             try { if (!Sistema.VigiaAtivo) Sistema.LancarVigia(); } catch (Exception) { }
             Sistema.PriorizarJogo();
@@ -682,6 +768,78 @@ class Janela : Form
             foreach (ListViewItem l in geral.Lista.Items) if (l.Text == "Ligado há") l.SubItems[1].Text = Sistema.Duracao(Sistema.LigadoHa);
         };
         FormClosed += (s, e) => { relogio.Dispose(); segundos.Dispose(); };
+    }
+
+    // ---------- Ícone perto do relógio ----------
+
+    void MontarBandeja()
+    {
+        Bandeja.Icon = new Icon(Icon, SystemInformation.SmallIconSize);
+        Bandeja.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Abrir(); };
+        Bandeja.ContextMenuStrip.Opening += (s, e) => { MontarMenuBandeja(); e.Cancel = false; }; // vazio, o Windows Forms cancelaria
+        Load += (s, e) => Bandeja.Visible = true;
+        FormClosed += (s, e) => Bandeja.Dispose(); // senão o ícone fica lá até passar o mouse
+    }
+
+    public void MontarMenuBandeja()
+    {
+        var menu = Bandeja.ContextMenuStrip.Items;
+        foreach (var velho in menu.Cast<ToolStripItem>().ToList()) velho.Dispose(); // também tira do menu
+        menu.Add("Abrir o Otimizador", null, (s, e) => Abrir());
+        menu.Add(new ToolStripSeparator());
+        if (Sistema.ModoJogo) { menu.Add(TextoVoltar, null, (s, e) => { Abrir(); voltar.PerformClick(); }); return; }
+        menu.Add(Sistema.TurboLigado ? TextoVoltar : "Ligar modo turbo", null, async (s, e) => { if (Preparar(paginaTurbo)) await prepararTurbo(AlternarTurbo); });
+
+        var lista = new ToolStripMenuItem("Modo jogo");
+        Action<string, string, string> jogo = (texto, arquivo, aberto) => lista.DropDownItems.Add(texto.Replace("&", "&&"), null, async (s, e) =>
+        {
+            if (!Preparar(paginaTurbo)) return;
+            string escolhido = arquivo ?? AdicionarJogo();
+            if (escolhido != null) await prepararTurbo(() => Jogar(escolhido, aberto));
+        });
+        Action<string> titulo = t => lista.DropDownItems.Add(new ToolStripMenuItem(t) { Enabled = false });
+        var abertos = Sistema.ProgramasAbertos();
+        if (abertos.Count > 0) titulo("Já aberto:");
+        foreach (var i in abertos) jogo(i.Detalhe.Length > 45 ? i.Detalhe.Substring(0, 45) + "..." : i.Detalhe, i.Exe, i.Nome);
+        var salvos = Sistema.Jogos().Where(File.Exists).ToList();
+        if (salvos.Count > 0) titulo("Abrir da sua lista:");
+        foreach (var arquivo in salvos) jogo(Path.GetFileNameWithoutExtension(arquivo), arquivo, null);
+        lista.DropDownItems.Add(new ToolStripSeparator());
+        jogo(Adicionar, null, null);
+        menu.Add(lista);
+
+        menu.Add("Limpar caches e temporários", null, async (s, e) =>
+        {
+            if (!Preparar(paginaLimpeza)) return;
+            while (!paginaLimpeza.Lista.Enabled && !IsDisposed) await Task.Delay(50); // a lista ainda está sendo lida
+            if (CanFocus && Ocupado() == null) paginaLimpeza.Executar(paginaLimpeza.Todos.Where(i => Sistema.CacheOuTemporario(i.Nome)).ToList());
+        });
+        menu.Add(new ToolStripSeparator());
+        menu.Add("Sair", null, (s, e) => { saindo = true; Close(); saindo = false; });
+    }
+
+    public void Abrir()
+    {
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    // Mostra a janela na tela pedida, para as perguntas e o andamento aparecerem. false se já há uma pergunta ou algo em andamento.
+    bool Preparar(Pagina p)
+    {
+        Abrir();
+        if (!CanFocus) return false; // uma pergunta aberta bloqueia a janela
+        string ocupado = Ocupado();
+        if (ocupado != null) { Avisar(ocupado); return false; }
+        abas.SelectedTab = (TabPage)p.Lista.Parent;
+        return true;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == PedidoAbrir) Abrir();
+        base.WndProc(ref m);
     }
 
     // Menu lateral: cada botão abre uma aba, separadas por assunto.
@@ -817,38 +975,53 @@ class Janela : Form
     async Task<string> AlternarTurbo()
     {
         if (Sistema.TurboLigado) return await Task.Run((Func<string>)Sistema.DesligarTurbo);
-        var apps = await Task.Run((Func<List<Item>>)Sistema.AbertosTurbo);
+        var jogosAbertos = await Task.Run((Func<string[]>)Sistema.JogosEmUso);
+        if (jogosAbertos.Length > 0 && !ContinuarAberto(string.Join(", ", jogosAbertos), "")) return null;
+        var apps = await Task.Run(() => Sistema.AbertosTurbo(jogosAbertos));
         var servicos = await Task.Run(() => Sistema.ServicosTurbo());
-        if (MessageBox.Show(this, "SALVE SEU TRABALHO. O modo turbo vai:\n\n• Fechar: " + string.Join(", ", apps.Select(i => i.Nome)) + TextoExcecoes()
+        if (MessageBox.Show(this, "SALVE SEU TRABALHO. O modo turbo vai:\n\n• Fechar: " + string.Join(", ", apps.Select(i => i.Nome)) + TextoExcecoes(jogosAbertos)
             + "\n\n• Parar os serviços: " + string.Join(", ", servicos) + "\n   (voltam ao desligar o turbo ou reiniciar)"
             + AvisoReabertos
             + "\n\n• Apagar temporários e logs, e liberar RAM\n\n• Ligar o Desempenho Máximo, sem animações\n\nContinuar?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
-            return await Task.Run(() => Sistema.LigarTurbo(apps));
+            return await Task.Run(() => Sistema.LigarTurbo(apps, false, jogosAbertos));
         return null;
     }
 
     const string AvisoReabertos = "\n\nEnquanto o modo estiver ligado, o que foi fechado e tentar voltar é fechado de novo, mesmo se você abrir. Para usar um deles, marque na lista antes.";
 
-    static string TextoExcecoes()
+    static string TextoExcecoes(params string[] jogos)
     {
-        var nomes = Sistema.Excecoes();
+        var nomes = jogos.Union(Sistema.Excecoes(), StringComparer.OrdinalIgnoreCase).ToArray();
         return nomes.Length == 0 ? "" : "\n\nContinuam abertos: " + string.Join(", ", nomes);
     }
 
-    async Task<string> Jogar(string exe)
+    // Sem isto parecia que nada aconteceu: o modo usa a janela que já está lá em vez de abrir outra.
+    bool ContinuarAberto(string nome, string extra)
     {
-        if (!File.Exists(exe)) return "O jogo não está mais aqui:\n" + exe + "\n\nTire da lista e adicione de novo.";
+        return MessageBox.Show(this, "JÁ ESTÁ ABERTO: " + nome + "\n\nO modo não vai abrir de novo: ele continua na janela que já está aberta." + extra
+            + "\n\nPara começar do zero, clique em Cancelar, feche o programa e tente de novo.", Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) == DialogResult.OK;
+    }
+
+    public async Task<string> Jogar(string exe, string aberto = null)
+    {
+        if (aberto == null && !File.Exists(exe)) return "O jogo não está mais aqui:\n" + exe + "\n\nTire da lista e adicione de novo.";
         var tela = Sistema.TelaDoJogo(exe).Split('|');
-        var apps = await Task.Run((Func<List<Item>>)Sistema.AbertosTurbo);
+        if (aberto == null)
+        {
+            aberto = Sistema.JogoJaAberto(exe);
+            if (aberto != null && !ContinuarAberto(aberto, tela[0] == "" ? "" : "\nEle pode não aceitar a troca de resolução com a janela aberta.")) return null;
+        }
+        var continua = aberto == null ? new string[0] : new[] { aberto };
+        var apps = await Task.Run(() => Sistema.AbertosTurbo(continua));
         if (MessageBox.Show(this, "SALVE TUDO ANTES. Estes programas serão fechados À FORÇA, e o que não foi salvo será perdido:\n"
-            + string.Join(", ", apps.Select(i => i.Nome)) + TextoExcecoes() + "\n\nJogo: " + exe
+            + string.Join(", ", apps.Select(i => i.Nome)) + TextoExcecoes(continua) + "\n\nJogo: " + exe + (aberto == null ? "" : " (já está aberto e continua)")
             + (tela[0] == "" ? "" : "\nResolução: " + tela[0] + " (a sua volta ao encerrar)") + (tela.Contains("cheia") ? "\nTela cheia, se o jogo permitir" : "")
             + "\n\nAté você clicar em \"Encerrar Modo Turbo\", ficam parados: área de trabalho, barra de tarefas, Windows Update, downloads, pesquisa, impressora e atualizador do Office."
             + AvisoReabertos
             + "\n\nTemporários" + (Sistema.TurboAtual ? "" : " e logs") + " serão apagados."
             + "\n\nSe a tela não voltar, reinicie o PC (Ctrl+Alt+Del, botão de energia).\n\nJá salvou tudo?",
             Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return null;
-        return await TentarJogo(() => Sistema.Jogar(exe, apps));
+        return await TentarJogo(() => Sistema.Jogar(exe, apps, aberto));
     }
 
     public async Task<string> TentarJogo(Func<string> jogar)
@@ -870,6 +1043,7 @@ class Janela : Form
     {
         turbo.Text = jogo.Checked ? "Abrir jogo em modo turbo" : Sistema.TurboLigado ? TextoVoltar : "Ligar modo turbo";
         energia.Checked = Sistema.DesempenhoMaximoAtivo();
+        Bandeja.Text = Sistema.TurboLigado ? "Otimizador: modo turbo ligado" : "Otimizador";
     }
 
     void MostrarMemoria() { memoria.Text = Sistema.Economizando ? "Modo turbo: informações pausadas" : Sistema.Memoria(); }
@@ -1072,7 +1246,9 @@ static class Programa
     [DllImport("user32.dll")]
     static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")]
-    static extern void SwitchToThisWindow(IntPtr janela, bool altTab);
+    static extern bool AllowSetForegroundWindow(int processo);
+    [DllImport("user32.dll")]
+    static extern bool PostMessageW(IntPtr janela, int mensagem, IntPtr w, IntPtr l);
 
     [STAThread]
     static void Main(string[] args)
@@ -1091,13 +1267,14 @@ static class Programa
             MessageBox.Show("O Otimizador precisa do Windows 10 (1809 ou mais novo) ou 11.\n\nEste PC tem: " + Sistema.EsteWindows + ".\n\nNada foi alterado.", "Otimizador", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        if (Sistema.SoltarDeOutro()) return;
         bool unica;
         using (new Mutex(true, "Local\\OtimizadorJanela", out unica))
         {
             if (unica) { Application.Run(new Janela()); return; }
-            // Já aberto: mostra a janela que existe, em vez de abrir outra.
-            var aberta = Process.GetProcessesByName(Sistema.EsteNome).FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero);
-            if (aberta != null) SwitchToThisWindow(aberta.MainWindowHandle, true);
+            // Já aberto: pede para a janela que existe aparecer, mesmo escondida perto do relógio.
+            AllowSetForegroundWindow(-1);
+            PostMessageW((IntPtr)0xFFFF, Janela.PedidoAbrir, IntPtr.Zero, IntPtr.Zero); // para todas; só o Otimizador conhece a mensagem
         }
     }
 }

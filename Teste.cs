@@ -65,6 +65,69 @@ static class Teste
 
     static Control Achar(Control c, string nome) { return c.AccessibleName == nome ? c : c.Controls.Cast<Control>().Select(x => Achar(x, nome)).FirstOrDefault(x => x != null); }
 
+    // Programas e desinstaladores falsos, em chave e pasta criadas aqui.
+    static void TestarProgramas()
+    {
+        const string chave = Chave + @"\Programas";
+        string pasta = Path.Combine(Path.GetTempPath(), "otimizador programa " + Process.GetCurrentProcess().Id);
+        Directory.CreateDirectory(pasta);
+        try
+        {
+            // O primeiro sai na hora e deixa outro processo removendo, como muitos desinstaladores fazem.
+            File.WriteAllText(pasta + "\\sai.cmd", "@start \"\" /b cmd /c \"ping -n 5 127.0.0.1 >nul & reg delete HKCU\\" + chave + "\\Sai /f >nul\"\r\n@exit");
+            File.WriteAllText(pasta + "\\fica.cmd", "@exit");
+            Action<string, string, string, object> criar = (sub, nome, extra, valor) =>
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(chave + "\\" + sub))
+                {
+                    k.SetValue("DisplayName", nome);
+                    k.SetValue("UninstallString", "\"" + pasta + "\\" + sub + ".cmd\"");
+                    if (extra != null) k.SetValue(extra, valor);
+                }
+            };
+            criar("Sai", "Programa A", "EstimatedSize", 5120);
+            criar("Fica", "Realtek Audio Driver", null, null);
+            criar("Oculto", "Peça interna", "SystemComponent", 1);
+            criar("Edge", "Microsoft Edge", null, null);
+            Func<List<Item>> ler = () => Sistema.Programas(RegistryHive.CurrentUser, RegistryView.Default, chave).OrderBy(i => i.Nome).ToList();
+            var itens = ler();
+            Verificar(itens.Count == 2 && itens[0].Detalhe == "Programa, 5 MB" && itens[0].Status == "" && itens[1].Status == "Com cuidado", "programas comuns, sem os ocultos e o Edge");
+            Verificar(Sistema.Desinstalar(itens[0]) == null && ler().Count == 1, "desinstalar programa espera o processo auxiliar");
+            string aviso = Sistema.Desinstalar(itens[1]);
+            Verificar(aviso != null && aviso.Contains("continua instalado"), "desinstalação cancelada avisa");
+        }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(chave, false); Directory.Delete(pasta, true); }
+    }
+
+    // Jogo falso, invisível e em tela cheia: o turbo e o modo jogo não podem fechá-lo.
+    static void TestarJogoAberto()
+    {
+        string nome = "otimizador-jogo-" + Process.GetCurrentProcess().Id, exe = Path.Combine(Path.GetTempPath(), nome + ".exe"), lnk = Path.Combine(Sistema.Pasta, "a.lnk");
+        File.Copy(Application.ExecutablePath, exe, true);
+        var p = Process.Start(new ProcessStartInfo(exe, "--jogo-falso") { UseShellExecute = false });
+        try
+        {
+            for (int i = 0; i < 100 && p.MainWindowHandle == IntPtr.Zero; i++) { Thread.Sleep(100); p.Refresh(); }
+            Action<string> atalho = parametros =>
+            {
+                dynamic a = ((dynamic)Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"))).CreateShortcut(lnk);
+                a.TargetPath = exe; a.Arguments = parametros; a.Save();
+            };
+            Directory.CreateDirectory(Sistema.Pasta);
+            Verificar(Sistema.ProgramasAbertos().Any(i => i.Nome == nome && i.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase)), "jogo aberto aparece para escolher");
+            atalho("");
+            bool semParametros = Sistema.JogoJaAberto(lnk) == nome;
+            atalho("-applaunch 1");
+            Verificar(Sistema.JogoJaAberto(exe) == nome && semParametros && Sistema.JogoJaAberto(lnk) == null && Sistema.JogoJaAberto(@"C:\outra\" + nome + ".exe") == null, "reconhecer o jogo que já está aberto");
+            bool antes = Sistema.JogosEmUso().Contains(nome);
+            Sistema.NotarTelaCheia(p.MainWindowHandle);
+            var emUso = Sistema.JogosEmUso();
+            Verificar(!antes && emUso.Contains(nome) && Sistema.AbertosTurbo().Any(i => i.Nome == nome) && !Sistema.AbertosTurbo(emUso).Any(i => i.Nome == nome), "turbo não fecha o jogo em tela cheia");
+        }
+        finally { p.Kill(); p.WaitForExit(); for (int i = 0; i < 20 && File.Exists(exe); i++) try { File.Delete(exe); } catch (UnauthorizedAccessException) { Thread.Sleep(100); } }
+        Verificar(!Sistema.JogosEmUso().Contains(nome) && Sistema.JogoJaAberto(exe) == null, "jogo fechado deixa de contar");
+    }
+
     static void TestarPartidas()
     {
         string m;
@@ -160,9 +223,11 @@ static class Teste
     {
         if (args.Length == 2 && args[0] == "--fps") { Environment.ExitCode = Sistema.ServirFps(int.Parse(args[1])); return; } // aberto pelo painel, como no programa de verdade
         if (args.Length == 1 && args[0] == "--dormir") { new System.Windows.Forms.Form().CreateControl(); Thread.Sleep(30000); return; }
+        if (args.Length == 1 && args[0] == "--jogo-falso") { Application.Run(new Form { Text = "Jogo & falso", FormBorderStyle = FormBorderStyle.None, WindowState = FormWindowState.Maximized, Opacity = 0 }); return; }
         // Dados numa pasta própria: um Otimizador aberto não vê os arquivos do teste, e as listas do usuário ficam intactas.
         Sistema.Pasta = Path.Combine(Path.GetTempPath(), "otimizador-dados-" + Process.GetCurrentProcess().Id);
         AppDomain.CurrentDomain.ProcessExit += (s, e) => { if (Directory.Exists(Sistema.Pasta)) Directory.Delete(Sistema.Pasta, true); };
+        if (args.Length > 0) { TestarTelas(args); return; }
         var abertos = Sistema.Abertos();
         Verificar(abertos.Count > 0 && !abertos.Any(i => i.Nome == "explorer" || i.Nome == "svchost" || i.Nome == "Teste"), "abertos sem processos do Windows");
         Verificar(Sistema.Inicializacao().Count > 0, "lista de inicialização");
@@ -172,6 +237,11 @@ static class Teste
         Verificar(apps[0].Nome == "Microsoft Edge" && apps[1].Nome == "Cortana" && apps[0].Acao != null && apps.Count(i => i.Nome.Contains("MicrosoftEdge") || i.Nome.Contains("549981C3F5F10")) == 0, "Edge e Cortana na lista de desinstalar");
         Console.WriteLine("       Edge: " + apps[0].Status + "; Cortana: " + apps[1].Status);
         if (apps[1].Status == "Não instalado") Verificar(Sistema.Desinstalar(apps[1]).Contains("não está instalado"), "desinstalar o que não existe só avisa");
+        Verificar(string.Join("~", Sistema.LinhaDesinstalar("MsiExec.exe /I{A-1}")) == "MsiExec.exe~/X{A-1}"
+            && string.Join("~", Sistema.LinhaDesinstalar(@"C:\Program Files\WinRAR\uninstall.exe")) == @"C:\Program Files\WinRAR\uninstall.exe~"
+            && string.Join("~", Sistema.LinhaDesinstalar("\"C:\\a b\\u.exe\" /I{A-1} /x")) == @"C:\a b\u.exe~/I{A-1} /x", "linha do desinstalador");
+        TestarProgramas();
+        TestarJogoAberto();
         // Desinstalador falso, numa pasta criada aqui: confere os parâmetros, o arquivo temporário e a arrumação no fim.
         string edge = Path.Combine(Path.GetTempPath(), "otimizador edge " + Process.GetCurrentProcess().Id);
         Directory.CreateDirectory(edge + "\\apps");
@@ -381,6 +451,8 @@ static class Teste
             Process.Start(new ProcessStartInfo(tmp + aux + ".exe", "-n 60 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true });
             Thread.Sleep(300);
             bool dois = filho.Length == 1 && Process.GetProcessesByName(aux).Length == 2;
+            var porPai = Process.GetProcessesByName(aux).Select(p => Sistema.AbertoPorOutro(p.Id)).ToList();
+            Verificar(porPai.Contains(true) && !Process.GetProcessesByName("svchost").Any(p => Sistema.AbertoPorOutro(p.Id)), "percebe quando foi aberto por um programa que o turbo fecha");
             string erro = Sistema.Fechar(aux, true, Sistema.ComAuxiliares(new[] { pai }));
             var restou = Process.GetProcessesByName(aux);
             Verificar(dois && erro == null && restou.Length == 1 && restou[0].Id == filho[0].Id, "exceção mantém o aplicativo e o auxiliar dele");
@@ -481,8 +553,11 @@ static class Teste
         }
         finally { File.Delete(exe); }
 
-        if (args.Length == 0) return;
-        // Com uma pasta como argumento, salva uma imagem de cada aba.
+    }
+
+    // Com uma pasta como argumento, testa só as telas e salva uma imagem de cada uma. Pode rodar ao mesmo tempo que o resto.
+    static void TestarTelas(string[] args)
+    {
         Directory.CreateDirectory(args[0]);
         Application.EnableVisualStyles();
         // Como no programa aberto: sem isto, cada tela seria preenchida de fora da janela, bem mais devagar.
@@ -644,6 +719,43 @@ static class Teste
             string lido = falhar(quebrado, true);
             Verificar(lido.StartsWith("O modo jogo não ligou: ") && lido.Contains("O Modo Turbo continua ligado") && lido.Contains("atalho do jogo está quebrado") == (quebrado == semAlvo) && !Sistema.ModoJogo && Sistema.AreaDeTrabalhoAberta, "aviso quando o jogo não abre (" + Path.GetExtension(quebrado) + ")");
         }
+        // Jogo já aberto: avisa antes de tudo, e cancelar não muda nada.
+        string aberto = "otimizador-aberto-" + Process.GetCurrentProcess().Id, exeAberto = Path.Combine(Path.GetTempPath(), aberto + ".exe");
+        File.Copy(Application.ExecutablePath, exeAberto, true);
+        var jaAberto = Process.Start(new ProcessStartInfo(exeAberto, "--jogo-falso") { UseShellExecute = false });
+        try
+        {
+            for (int i = 0; i < 100 && jaAberto.MainWindowHandle == IntPtr.Zero; i++) { Thread.Sleep(100); jaAberto.Refresh(); }
+            var avisos = new List<string>();
+            int esperas = 0;
+            using (var espia = new System.Windows.Forms.Timer { Interval = 200, Enabled = true })
+            {
+                espia.Tick += (s, e) =>
+                {
+                    IntPtr aviso = IntPtr.Zero;
+                    int dono = 0;
+                    do { aviso = FindWindowExW(IntPtr.Zero, aviso, "#32770", j.Text); if (aviso != IntPtr.Zero) GetWindowThreadProcessId(aviso, out dono); } while (aviso != IntPtr.Zero && dono != Process.GetCurrentProcess().Id);
+                    if (aviso == IntPtr.Zero || ++esperas < 4) return;
+                    var t = new System.Text.StringBuilder(2000);
+                    GetWindowTextW(GetDlgItem(aviso, 0xFFFF), t, t.Capacity);
+                    avisos.Add(t.ToString());
+                    Rectangle r;
+                    GetWindowRect(aviso, out r);
+                    using (var b = new Bitmap(r.Width - r.X, r.Height - r.Y))
+                    {
+                        using (var g = Graphics.FromImage(b)) { var h = g.GetHdc(); PrintWindow(aviso, h, 2); g.ReleaseHdc(h); }
+                        b.Save(Path.Combine(args[0], "aviso-aberto.png"));
+                    }
+                    PostMessageW(aviso, 0x111, (IntPtr)7, IntPtr.Zero); // "Não", se for a pergunta errada
+                    PostMessageW(aviso, 0x111, (IntPtr)2, IntPtr.Zero); // Cancelar
+                };
+                var t3 = j.Jogar(exeAberto);
+                var limite = DateTime.Now.AddSeconds(20);
+                while (!t3.IsCompleted && DateTime.Now < limite) { Application.DoEvents(); Thread.Sleep(20); }
+                Verificar(t3.IsCompleted && t3.Result == null && avisos.Count > 0 && avisos[0].StartsWith("JÁ ESTÁ ABERTO: " + aberto) && !Sistema.ModoJogo && !Sistema.TurboLigado && !jaAberto.HasExited, "avisa que o jogo já está aberto, e cancelar não muda nada");
+            }
+        }
+        finally { jaAberto.Kill(); jaAberto.WaitForExit(); for (int i = 0; i < 20 && File.Exists(exeAberto); i++) try { File.Delete(exeAberto); } catch (UnauthorizedAccessException) { Thread.Sleep(100); } }
         caixa.Checked = false;
         Verificar(achouBotao, "botão que o aviso manda clicar existe");
         string semTurbo = falhar(semJogo, false);
@@ -796,6 +908,34 @@ static class Teste
         var soRam = Sistema.LerSensores(new List<string> { "ram" });
         Verificar(soRam.Count == 1 + (soRam.ContainsKey("cputemp") ? 1 : 0) && soRam.ContainsKey("ram"), "painel do jogo lê só o que mostra");
         abas.SelectedIndex = 0;
+        // Ícone perto do relógio: o menu de cada modo, o X que só esconde e o pedido de abrir vindo de outro processo.
+        Func<string> menuBandeja = () => { j.MontarMenuBandeja(); return string.Join("|", j.Bandeja.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Select(i => i.Text)); };
+        string menuNormal = menuBandeja();
+        var menuJogo = j.Bandeja.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Modo jogo").DropDownItems;
+        Verificar(menuNormal == "Abrir o Otimizador|Ligar modo turbo|Modo jogo|Limpar caches e temporários|Sair" && menuJogo[menuJogo.Count - 1].Text == "Adicionar jogo..." && j.Bandeja.Visible && j.Bandeja.Icon != null, "menu perto do relógio");
+        j.Bandeja.ContextMenuStrip.Show(j, 300, 100);
+        bombear();
+        ((ToolStripMenuItem)j.Bandeja.ContextMenuStrip.Items[3]).ShowDropDown();
+        bombear();
+        using (var b = new Bitmap(j.Bandeja.ContextMenuStrip.Width, j.Bandeja.ContextMenuStrip.Height)) { j.Bandeja.ContextMenuStrip.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); b.Save(Path.Combine(args[0], "bandeja.png")); }
+        j.Bandeja.ContextMenuStrip.Close();
+        Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado" });
+        string menuTurbo = menuBandeja();
+        Sistema.SalvarLinhas("modojogo.txt", new[] { "teste" });
+        string menuModoJogo = menuBandeja();
+        File.Delete(Path.Combine(Sistema.Pasta, "modojogo.txt"));
+        File.Delete(Path.Combine(Sistema.Pasta, "turbo.txt"));
+        Verificar(menuTurbo.Contains("|Encerrar Modo Turbo|") && menuModoJogo == "Abrir o Otimizador|Encerrar Modo Turbo", "menu com o turbo e com o modo jogo ligados");
+        if (Sistema.AreaDeTrabalhoAberta)
+        {
+            j.Close();
+            bool escondeu = !j.Visible && !j.IsDisposed;
+            PostMessageW(j.Handle, Janela.PedidoAbrir, IntPtr.Zero, IntPtr.Zero);
+            bombear();
+            Verificar(escondeu && j.Visible, "o X esconde a janela e abrir de novo a traz de volta");
+        }
+        var limpos = Sistema.Limpeza().Select(i => i.Nome).Where(Sistema.CacheOuTemporario).ToList();
+        Verificar(limpos.Contains("Temporários do Windows") && limpos.Contains("Cache de miniaturas") && !limpos.Any(n => n.Contains("DirectX") || n.StartsWith("Logs") || n.StartsWith("Downloads")), "limpeza rápida só pega caches e temporários");
         // Limpeza em andamento, com uma tarefa falsa: a tela de espera cobre só a aba dela.
         var pagLimpeza = paginas.Single(p => p.Text == "Limpeza");
         var limpeza = (Pagina)pagLimpeza.Tag;

@@ -64,9 +64,10 @@ static partial class Sistema
     }
 
     // Os aplicativos e tudo o que eles abriram: fechar um auxiliar (ex.: msedgewebview2) quebraria o aplicativo mantido.
-    public static HashSet<int> ComAuxiliares(string[] nomes)
+    public static HashSet<int> ComAuxiliares(string[] nomes) { return ComAuxiliares(nomes.SelectMany(Processos).Select(p => p.Id)); }
+    static HashSet<int> ComAuxiliares(IEnumerable<int> ids)
     {
-        var manter = new HashSet<int>(nomes.SelectMany(Processos).Select(p => p.Id));
+        var manter = new HashSet<int>(ids);
         var porPai = FotoProcessos().ToLookup(e => e.Pai, e => e.Id);
         var fila = new Queue<int>(manter);
         while (fila.Count > 0) foreach (int id in porPai[fila.Dequeue()]) if (manter.Add(id)) fila.Enqueue(id);
@@ -100,10 +101,17 @@ static partial class Sistema
         return abertos.Concat(LerLinhas("excecoes.txt").Where(n => !Essencial(n) && !abertos.Any(i => i.Nome.Equals(n, StringComparison.OrdinalIgnoreCase))).Select(n => new Item { Nome = n, Status = "Fechado" })).ToList();
     }
 
-    public static List<Item> AbertosTurbo()
+    // "jogos": os que já estão abertos e precisam continuar.
+    public static List<Item> AbertosTurbo(params string[] jogos)
     {
-        var excecoes = Excecoes();
+        var excecoes = Excecoes().Concat(ComLancadores(jogos)).ToList();
         return Abertos().Where(i => !excecoes.Contains(i.Nome, StringComparer.OrdinalIgnoreCase)).ToList();
+    }
+
+    // Fechar a Steam, por exemplo, derruba o jogo que ela abriu.
+    static string[] ComLancadores(string[] jogos)
+    {
+        return jogos.Length == 0 ? jogos : jogos.Concat(Processos(null).Select(p => p.ProcessName).Where(n => Regex.IsMatch(n, Lancadores, RegexOptions.IgnoreCase))).Distinct().ToArray();
     }
 
     // ---------- Pontos de restauração ----------
@@ -245,7 +253,7 @@ function ExcluirPontos($numeros){
     public static bool TurboAtual { get { return TurboLigado && File.GetLastWriteTime(Dados("turbo.txt")) > DateTime.Now.AddMilliseconds(-(double)GetTickCount64()); } }
 
     // Pode ser chamado com o turbo já ligado; o estado original guardado na primeira vez é mantido.
-    public static string LigarTurbo(List<Item> apps, bool forcar = false)
+    public static string LigarTurbo(List<Item> apps, bool forcar = false, params string[] jogos)
     {
         bool primeira = !TurboAtual;
         if (primeira) Apagar(Fechados);
@@ -278,14 +286,14 @@ function ExcluirPontos($numeros){
 
         try { LigarDesempenhoMaximo(); } catch (Exception e) { avisos.Add(e.Message); }
         if (animacoes.Ativo) animacoes.Direto(false);
-        avisos.AddRange(FecharTodos(apps, forcar, ComAuxiliares(Excecoes())));
+        avisos.AddRange(FecharTodos(apps, forcar, ComAuxiliares(Excecoes().Concat(ComLancadores(jogos)).ToArray())));
         // O que ficou com janela está perguntando se deve salvar: você decidiu manter, então não insiste.
         LembrarFechados(apps.Select(i => i.Nome).Where(n => !Processos(n).Any(p => p.MainWindowHandle != IntPtr.Zero)));
 
         // Depois de fechar os programas, para pegar o que eles seguravam; arquivo ainda aberto fica.
         string saida;
         try { PowerShell(Funcoes + TempUsuario(), out saida); } catch (Exception e) { avisos.Add("Temporários: " + e.Message); }
-        LimparRam();
+        LimparRam(jogos);
 
         for (int i = 0; i < 20 && Servicos(servicos, ServiceControllerStatus.Stopped).Count < servicos.Count; i++) Thread.Sleep(250);
         avisos.Insert(0, "Modo turbo ligado." + (parar ? " Serviços parados: " + Servicos(servicos, ServiceControllerStatus.Stopped).Count + " de " + servicos.Count + "." : "") + "\nTemporários" + (primeira ? " e logs" : "") + " apagados: " + (Math.Max(0, EspacoLivre() - livre) >> 20) + " MB.\n" + Memoria());

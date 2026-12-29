@@ -13,12 +13,13 @@ O arquivo não tem assinatura digital, então o Windows pode mostrar um aviso do
 **Início**
 - **Visão geral:** as peças do PC e o que dá para melhorar.
 - **Jogo e turbo:** fecha programas, para serviços dispensáveis e libera memória. No modo jogo, abre o jogo com prioridade, na resolução escolhida e em tela cheia (se o jogo permitir). O que foi fechado é fechado de novo se tentar voltar, menos o jogo e o que você marcar. Ao encerrar, a resolução, os serviços e a energia voltam ao que eram.
+- **Ícone perto do relógio:** ligue o turbo ou o modo jogo e limpe caches e temporários pelo botão direito, mesmo com o jogo já aberto. O X da janela só a esconde; para fechar, use "Sair".
 
 **Programas**
 - **Aplicativos abertos:** memória e CPU de cada um, para fechar o que não usa.
 - **Iniciar com o Windows:** liga e desliga o que abre junto.
 - **O que abre sozinho:** programas, tarefas e serviços que não são do Windows, com aviso para os suspeitos.
-- **Desinstalar apps:** remove apps da Loja.
+- **Desinstalar apps:** remove apps da Loja e abre o desinstalador dos programas comuns.
 
 **Windows**
 - **Recursos do Windows** e **Políticas:** ajustes que podem ser desfeitos.
