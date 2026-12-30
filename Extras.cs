@@ -1,4 +1,4 @@
-// Limpeza, políticas do Windows, efeitos visuais e zona de risco.
+// Ajustes do Windows, políticas, limpeza e zona de risco.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -35,11 +35,13 @@ function LimparPasta($d){
             + string.Concat(comandos.Select(c => "try { " + c + " } catch { $falhou=1 }\n")) + "exit $falhou";
     }
 
+    public static Func<ProcessStartInfo, Process> AbrirAdmin = Process.Start; // os testes trocam, para simular a recusa
+
     static void ExecutarAdmin(List<string> comandos)
     {
         if (comandos.Count == 0) return;
         var info = new ProcessStartInfo("powershell.exe", Codificar(MontarAdmin(comandos))) { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
-        using (var p = Process.Start(info)) // recusar o UAC lança Win32Exception, mostrada na tela
+        using (var p = AbrirAdmin(info)) // recusar o UAC lança Win32Exception, mostrada na tela
         {
             p.WaitForExit();
             if (p.ExitCode != 0) throw new Exception("O Windows recusou alguma mudança. Confira o status na lista.");
@@ -63,6 +65,40 @@ function LimparPasta($d){
             Desligar = string.Join("; ", p.Select(x => "GravarPol '" + x[0] + "' '" + x[1] + "' " + x[2])),
             Ligar = string.Join("; ", p.Select(x => "RemoverPol '" + x[0] + "' '" + x[1] + "'"))
         };
+    }
+
+    // ---------- Ajustes ----------
+    // Só entra aqui o que deixa de rodar, baixar ou desenhar algo. O que é política de administrador fica na aba "Políticas".
+
+    public static bool TemBateria { get { return (System.Windows.Forms.SystemInformation.PowerStatus.BatteryChargeStatus & System.Windows.Forms.BatteryChargeStatus.NoSystemBattery) == 0; } }
+
+    public static List<Item> Recursos()
+    {
+        const string gerenciado = "O navegador mostra \"gerenciado\"; é normal";
+        var busca = Servico("Indexação da pesquisa", "WSearch", "Automatic", "Busca de arquivos e do Outlook fica lenta", "Menos disco e CPU");
+        if (busca != null) busca.Ligar += "; Start-Service WSearch";
+        return new[] {
+            Politica("Edge em segundo plano", "Libera RAM com o Edge fechado", gerenciado, @"SOFTWARE\Policies\Microsoft\Edge|BackgroundModeEnabled|0"),
+            Politica("Chrome em segundo plano", "Libera RAM com o Chrome fechado", gerenciado, @"SOFTWARE\Policies\Google\Chrome|BackgroundModeEnabled|0"),
+            Politica("Brave em segundo plano", "Libera RAM com o Brave fechado", gerenciado, @"SOFTWARE\Policies\BraveSoftware\Brave|BackgroundModeEnabled|0"),
+            busca,
+            Servico("Telemetria do Windows", "DiagTrack", "Automatic", "Em PC de empresa, confirme com a TI", "Menos disco, CPU e rede"),
+            Registro("Instalação automática de apps sugeridos", Base + @"\ContentDeliveryManager", "SilentInstalledAppsEnabled", "Menos downloads", ""),
+            Animacoes(),
+            Registro("Transparência", Base + @"\Themes\Personalize", "EnableTransparency", "Menos uso da placa de vídeo", ""),
+            Registro("Gravação de jogos (Game DVR)", @"System\GameConfigStore", "GameDVR_Enabled", "Jogos mais leves", "A Xbox Game Bar deixa de gravar a tela", Base + @"\GameDVR|AppCaptureEnabled"),
+            Hibernacao(),
+        }.Concat(MemoriaDesligada()).Where(i => i != null).ToList();
+    }
+
+    static IEnumerable<Item> MemoriaDesligada()
+    {
+        // Desligar estes dois deixa o PC pior, ainda mais com pouca RAM.
+        var paginas = LerMaquina(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles") as string[];
+        if (paginas != null && paginas.All(p => p.Trim() == "")) yield return new Item { Nome = "Memória virtual", Status = "Desativado", Reiniciar = true, Detalhe = "Ligue: sem ela, programas fecham sozinhos", Extra = "Usa alguns GB de disco; vale após reiniciar",
+            Ligar = "Get-CimInstance Win32_ComputerSystem | Set-CimInstance -Property @{AutomaticManagedPagefile=$true}" };
+        if (Process.GetProcessesByName("Memory Compression").Length == 0) yield return new Item { Nome = "Compressão de memória", Status = "Desativado", Reiniciar = true, Detalhe = "Ligue: cabe mais na RAM", Extra = "Vale após reiniciar",
+            Ligar = "Enable-MMAgent -MemoryCompression" };
     }
 
     // ---------- Conferência das políticas ----------
@@ -99,7 +135,7 @@ function LimparPasta($d){
     // O que o Windows Update diz de si mesmo: true se segue automático, null se não respondeu.
     static bool? UpdateAutomatico()
     {
-        if (ServicoAtivo("wuauserv") == false) return false; // desligado na Zona de risco
+        if (ServicoAtivo("wuauserv") == false) return false; // serviço desativado
         try
         {
             dynamic update = Activator.CreateInstance(Type.GetTypeFromProgID("Microsoft.Update.AutoUpdate"));
@@ -109,14 +145,14 @@ function LimparPasta($d){
     }
 
     // Preenche Status, Aviso e Exame. Qualquer Status diferente de "Ativo" quer dizer que está no registro e pode ser removido.
-    public static void Examinar(Item i, string edicao, Func<string[], object> registro, Func<string, int?> emVigor, Func<bool?> updateAutomatico)
+    public static void Examinar(Item i, string edicao, Func<string[], object> registro, Func<string, int?> emVigor, Func<bool?> updateAutomatico, bool temEdge = true)
     {
         Func<string, bool> tem = v => i.Valores.Any(x => x[1] == v);
         int gravados = i.Valores.Count(x => int.Parse(x[2]).Equals(registro(x)));
         bool home = edicao.StartsWith("Core"), empresa = Regex.IsMatch(edicao, "Enterprise|Education");
         bool soEmpresa = !empresa && SoEmpresa.Any(tem), edge = i.Valores.Any(x => x[0].EndsWith(@"\Microsoft\Edge")), update = i.Valores.Any(x => x[0].Contains("WindowsUpdate"));
         string limite = soEmpresa ? "⚠ Só vale no Enterprise/Education" : tem("AllowTelemetry") && !empresa ? "⚠ Reduz, mas não zera"
-            : home && update ? "⚠ O Home costuma ignorar" : home && !edge ? "⚠ Sem garantia no Home" : "";
+            : edge && !temEdge ? "⚠ O Edge não está instalado" : home && update ? "⚠ O Home costuma ignorar" : home && !edge ? "⚠ Sem garantia no Home" : "";
         var lidos = i.Valores.Where(x => emVigor(x[1]) != null).ToList();
         bool? automatico = gravados == i.Valores.Count && tem("NoAutoUpdate") ? updateAutomatico() : null;
         string explicacao;
@@ -129,10 +165,11 @@ function LimparPasta($d){
         }
         else if (soEmpresa) { i.Status = "Gravado"; i.Aviso = limite; explicacao = "Esta edição do Windows não usa esta política."; }
         else if (tem("AllowTelemetry") && !empresa) { i.Status = "Reduzido"; i.Aviso = limite; explicacao = "Corta os dados opcionais; os obrigatórios continuam."; }
-        else if (automatico == true) { i.Status = "Sem efeito"; i.Aviso = "✖ O Windows Update segue ligado"; explicacao = "Continua automático. Reinicie e confira. Se não mudar, use \"Windows Update\" na Zona de risco."; }
+        else if (automatico == true) { i.Status = "Sem efeito"; i.Aviso = "✖ O Windows Update segue ligado"; explicacao = "Continua automático. Reinicie e confira. Se não mudar, este Windows não aceita a política."; }
         else if (automatico == false) { i.Status = "Desativado"; i.Aviso = "✔ Confirmado no Windows Update"; explicacao = "Não está mais automático."; }
         else if (lidos.Any(x => emVigor(x[1]) != int.Parse(x[2]))) { i.Status = "Gravado"; i.Aviso = "⚠ O Windows ainda não leu"; explicacao = "Reinicie o PC para valer."; }
         else if (lidos.Count > 0) { i.Status = "Desativado"; i.Aviso = home ? "✔ Em vigor, sem garantia" : "✔ Em vigor no Windows"; explicacao = "Está em vigor." + (home ? " No Home, sem garantia total." : ""); }
+        else if (edge && !temEdge) { i.Status = "Gravado"; i.Aviso = limite; explicacao = "Não muda nada enquanto o Edge não estiver instalado."; }
         else if (edge) { i.Status = "Gravado"; i.Aviso = "O Edge lê ao abrir"; explicacao = "Para confirmar, abra edge://policy no Edge."; }
         else { i.Status = "Gravado"; i.Aviso = limite != "" ? limite : "Sem como conferir"; explicacao = "O Windows não tem como confirmar o efeito." + (limite != "" ? " No Home, sem garantia." : ""); }
 
@@ -229,7 +266,8 @@ function LimparPasta($d){
                 sistema + "EnableActivityFeed|0", sistema + "PublishUserActivities|0", sistema + "AllowCrossDeviceClipboard|0"),
         };
         itens.RemoveAll(i => i.Desligar == ""); // nenhuma das políticas do item existe nesta versão do Windows
-        foreach (var i in itens) Examinar(i, Edicao, x => LerMaquina(x[0], x[1]), EmVigor, UpdateAutomatico);
+        bool temEdge = InstaladorEdge() != null;
+        foreach (var i in itens) Examinar(i, Edicao, x => LerMaquina(x[0], x[1]), EmVigor, UpdateAutomatico, temEdge);
         return itens;
     }
 
@@ -316,7 +354,6 @@ function LimparPasta($d){
     public static bool PastaTemporaria(string pasta) { return Regex.IsMatch(pasta, @"^[A-Z]:\\(.+\\)?te?mp(\\|$)", RegexOptions.IgnoreCase); }
     static string[] PastaTemp() { return new[] { Path.GetTempPath() }.Where(PastaTemporaria).ToArray(); }
 
-    public static string TempUsuario() { return LimparPastas(PastaTemp().Concat(RelatoriosErro())); }
     public static string TempWindows() { return LimparPastas(new[] { Path.Combine(PastaWindows, "Temp") }); }
 
     // Só estas: outras pastas de Windows\Logs servem à recuperação do sistema e à verificação da inicialização.
@@ -331,8 +368,6 @@ function LimparPasta($d){
     public static List<Item> Limpeza()
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string explorer = Path.Combine(local, @"Microsoft\Windows\Explorer");
-        var miniaturas = Directory.Exists(explorer) ? new DirectoryInfo(explorer).GetFiles("*cache_*.db") : new FileInfo[0];
         const string admin = "Pede administrador";
         var itens = new List<Item> {
             Pastas("Temporários do usuário (Temp)", "Apaga tudo, menos arquivos abertos", null, PastaTemp()),
@@ -345,15 +380,12 @@ function LimparPasta($d){
             CacheNavegador("Edge", "msedge", Path.Combine(local, @"Microsoft\Edge\User Data")),
             CacheNavegador("Chrome", "chrome", Path.Combine(local, @"Google\Chrome\User Data")),
             Pastas("Relatórios de erro", "Só servem para suporte", null, RelatoriosErro()),
-            Pastas("Cache gráfico (DirectX)", "Jogos podem engasgar na primeira vez", null, new[] { Path.Combine(local, "D3DSCache") }),
-            new Item { Nome = "Cache de miniaturas", Status = (miniaturas.Sum(f => f.Length) >> 20) + " MB", Detalhe = "O Windows recria ao abrir as pastas",
-                Comando = "Get-ChildItem -LiteralPath " + Aspas(explorer) + " -Filter *cache_*.db -Force | ForEach-Object { try{[IO.File]::Delete($_.FullName)}catch{} }" },
         };
         return itens.Where(i => i.Comando != "").ToList();
     }
 
-    // Para o ícone perto do relógio. O cache gráfico fica de fora: sem ele, o jogo engasga.
-    public static bool CacheOuTemporario(string nome) { return Regex.IsMatch(nome, "^(Temporários|Cache) ") && !nome.StartsWith("Cache gráfico"); }
+    // Para o ícone perto do relógio.
+    public static bool CacheOuTemporario(string nome) { return Regex.IsMatch(nome, "^(Temporários|Cache) "); }
 
     static long EspacoLivre()
     {
@@ -387,58 +419,6 @@ function LimparPasta($d){
         using (var eu = Process.GetCurrentProcess()) EmptyWorkingSet(eu.Handle);
     }
 
-    static string LimparRam() { return LimparRam(new string[0]); }
-    static string LimparRam(string[] jogos)
-    {
-        string antes = Memoria();
-        // Programas de áudio e rede ficam de fora para o som não falhar; o jogo aberto, para não engasgar.
-        foreach (var p in Processos(null).Where(p => !Essencial(p.ProcessName) && !jogos.Contains(p.ProcessName))) try { EmptyWorkingSet(p.Handle); } catch { } // processo protegido ou encerrado
-        return "Antes: " + antes + "\nDepois: " + Memoria();
-    }
-
-    // true só quando dá para ter certeza de que o programa da linha de inicialização não existe mais.
-    public static bool ComandoOrfao(string comando)
-    {
-        var m = Regex.Match(Environment.ExpandEnvironmentVariables(comando ?? ""), "^\\s*(?:\"([^\"]+\\.exe)\"|(\\S.*?\\.exe)(?=\\s|$))", RegexOptions.IgnoreCase);
-        string exe = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
-        // Só disco local montado: unidade de rede ou removível pode estar apenas desconectada.
-        if (!Regex.IsMatch(exe, @"^[A-Za-z]:\\")) return false;
-        var disco = new DriveInfo(exe.Substring(0, 1));
-        return disco.DriveType == DriveType.Fixed && disco.IsReady && !File.Exists(exe);
-    }
-
-    static string LimparRegistro()
-    {
-        const string explorer = Base + @"\Explorer\";
-        var chaves = new[] {
-            explorer + "RecentDocs", explorer + "RunMRU", explorer + "TypedPaths",
-            explorer + @"ComDlg32\OpenSavePidlMRU", explorer + @"ComDlg32\LastVisitedPidlMRU",
-            @"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
-            @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
-        };
-        string pasta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Otimizador", "registro-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
-        Directory.CreateDirectory(pasta);
-        int copia = 0, limpas = 0, orfaos = 0;
-        Func<string, bool> salvar = chave =>
-        {
-            string saida;
-            return Executar("reg.exe", "export \"HKCU\\" + chave + "\" \"" + Path.Combine(pasta, ++copia + ".reg") + "\" /y", out saida) == 0;
-        };
-        foreach (var chave in chaves)
-        {
-            using (var k = Registry.CurrentUser.OpenSubKey(chave)) if (k == null) continue;
-            if (!salvar(chave)) continue; // sem cópia, não apaga
-            Registry.CurrentUser.DeleteSubKeyTree(chave, false);
-            limpas++;
-        }
-        using (var run = Registry.CurrentUser.OpenSubKey(Base + @"\Run", true))
-        {
-            var mortos = run == null ? new List<string>() : run.GetValueNames().Where(n => ComandoOrfao(run.GetValue(n) as string)).ToList();
-            if (mortos.Count > 0 && salvar(Base + @"\Run")) foreach (var n in mortos) { run.DeleteValue(n); orfaos++; }
-        }
-        return "Registro: " + limpas + " históricos limpos e " + orfaos + " programas inexistentes removidos da inicialização.\nPara desfazer, abra os arquivos .reg em " + pasta;
-    }
-
     static string Abrir(string endereco, string mensagem) { Process.Start(endereco); return mensagem; }
 
     static List<Item> Antivirus()
@@ -468,36 +448,10 @@ function LimparPasta($d){
 
     public static List<Item> Risco()
     {
-        const string au = @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
-        var paginas = LerMaquina(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", "PagingFiles") as string[];
-        var itens = new List<Item> {
-            new Item { Nome = "Limpar RAM", Status = "Ação única", Detalhe = "Libera RAM por alguns minutos", Extra = "Programas engasgam um pouco", Acao = LimparRam },
-            new Item { Nome = "Limpar registro", Status = "Ação única", Detalhe = "Quase nenhum", Extra = "Perde listas de recentes; cópia em Documentos", Acao = LimparRegistro },
-        };
+        var itens = new List<Item>();
         try { itens.AddRange(Antivirus()); }
         catch (Exception e) { itens.Add(new Item { Nome = "Antivírus", Status = "Não lido", Detalhe = e.Message, Acao = () => Abrir("windowsdefender://", "Use a janela da Segurança do Windows que abriu.") }); }
 
-        var update = Politica("Windows Update", "Sem downloads nem reinício fora de hora", "Sem correções de segurança; a Loja pode parar", au + "|NoAutoUpdate|1");
-        // Pelo serviço, porque a aba Políticas grava a mesma política sem parar o serviço.
-        update.Status = ServicoAtivo("wuauserv") == false ? "Desativado" : "Ativo";
-        update.Desligar += "; Set-Service wuauserv -StartupType Disabled; Set-Service UsoSvc -StartupType Disabled; Stop-Service UsoSvc,wuauserv -Force";
-        update.Ligar += "; Set-Service wuauserv -StartupType Manual; Set-Service UsoSvc -StartupType Automatic; Start-Service UsoSvc";
-        itens.Add(update);
-
-        itens.Add(new Item
-        {
-            Nome = "Paginação (memória virtual)", Status = paginas != null && paginas.Any(p => p.Trim() != "") ? "Ativo" : "Desativado", Reiniciar = true,
-            Detalhe = "Libera alguns GB de disco", Extra = "Programas fecham sozinhos se a RAM acabar",
-            Desligar = "Get-CimInstance Win32_ComputerSystem | Set-CimInstance -Property @{AutomaticManagedPagefile=$false}; Get-CimInstance Win32_PageFileSetting | Remove-CimInstance",
-            Ligar = "Get-CimInstance Win32_ComputerSystem | Set-CimInstance -Property @{AutomaticManagedPagefile=$true}"
-        });
-        // shortcut: o status só muda após reiniciar, porque ler a configuração (Get-MMAgent) exige administrador.
-        itens.Add(new Item
-        {
-            Nome = "Compressão de memória", Status = Process.GetProcessesByName("Memory Compression").Length > 0 ? "Ativo" : "Desativado", Reiniciar = true,
-            Detalhe = "Um pouco menos de CPU", Extra = "Usa mais RAM; pior com 16 GB ou menos",
-            Desligar = "Disable-MMAgent -MemoryCompression", Ligar = "Enable-MMAgent -MemoryCompression"
-        });
         itens.Add(IntegridadeMemoria());
         return itens;
     }
@@ -515,8 +469,8 @@ function LimparPasta($d){
         return i;
     }
 
-    // Limpar RAM e abrir a tela do antivírus não mudam nada que um ponto de restauração desfaça.
-    public static bool PrecisaPonto(Item i) { return i.Acao == null || i.Nome == "Limpar registro"; }
+    // Abrir a tela do antivírus não muda nada que um ponto de restauração desfaça.
+    public static bool PrecisaPonto(Item i) { return i.Acao == null; }
 
     public static string ExecutarRisco(List<Item> itens)
     {

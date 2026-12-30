@@ -324,12 +324,13 @@ static partial class Sistema
     // A janela cria a memória compartilhada e diz qual programa medir; o segundo processo (medidor) escreve nela o instante de cada quadro.
 
     static string NomeFps { get { return EsteNome + "Fps"; } } // os testes têm outro nome e não derrubam o medidor do programa aberto
-    const int Alvo = 8, Medido = 16, Contagem = 24, Inicio = 64, MaxQuadros = 32768; // posições na memória; 32768 quadros = 30 s a 1000 FPS
+    const int Alvo = 8, Medido = 16, Contagem = 24, Batida = 56, Inicio = 64, MaxQuadros = 32768; // posições na memória; 32768 quadros = 30 s a 1000 FPS
     static MemoryMappedFile memoriaFps;
     static MemoryMappedViewAccessor quadros;
     static Process medidor;
 
-    public static bool FpsAtivo { get { return medidor != null && !medidor.HasExited && quadros.ReadInt32(PararMedidor) == 0; } }
+    // O medidor pode ter sido aberto pela guarda dos serviços: vale o sinal que ele dá a cada segundo.
+    public static bool FpsAtivo { get { PrepararFps(); return Stopwatch.GetTimestamp() - quadros.ReadInt64(Batida) < 3 * Stopwatch.Frequency && quadros.ReadInt64(Batida) != 0 && quadros.ReadInt32(PararMedidor) == 0; } }
     public static bool FpsParado { get { return quadros.ReadInt32(PararMedidor) != 0; } }
     public static void PararFps() { PrepararFps(); quadros.Write(PararMedidor, 1); }
 
@@ -340,27 +341,36 @@ static partial class Sistema
         quadros = memoriaFps.CreateViewAccessor();
     }
 
+    static Process AbrirMedidor(string verbo = null)
+    {
+        PrepararFps();
+        quadros.Write(PararMedidor, 0);
+        return Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--fps " + Process.GetCurrentProcess().Id) { UseShellExecute = verbo != null, Verb = verbo ?? "" });
+    }
+
     // Tenta sem administrador: basta a conta estar no grupo "Usuários de log de desempenho". O medidor fecha junto com o Otimizador.
     public static void AtivarFps(bool pedirAdmin)
     {
         if (FpsAtivo) return;
         PrepararFps();
         if (medidor != null) medidor.WaitForExit(5000); // acabou de ser desligado: espera sair antes de abrir outro
-        quadros.Write(PararMedidor, 0);
-        string opcao = "--fps " + Process.GetCurrentProcess().Id;
-        medidor = Process.Start(new ProcessStartInfo(Application.ExecutablePath, opcao) { UseShellExecute = false });
+        medidor = AbrirMedidor();
         if (!medidor.WaitForExit(1500)) return;
         if (!pedirAdmin) return;
-        if (medidor.ExitCode == 5) medidor = Process.Start(new ProcessStartInfo(Application.ExecutablePath, opcao) { Verb = "runas", UseShellExecute = true }); // 5 = acesso negado
+        if (medidor.ExitCode == 5) medidor = AbrirMedidor("runas"); // 5 = acesso negado
         if (medidor.WaitForExit(1500)) throw new Exception("o Windows não deixou contar os quadros (código " + medidor.ExitCode + ").");
     }
 
     public static void MedirPrograma(int id) { PrepararFps(); quadros.Write(Alvo, (long)id); }
 
     // Tempo de cada quadro em ms, do mais antigo para o mais novo, dos últimos segundos pedidos. Vazio se o programa parou de desenhar.
-    public static List<float> TemposDeQuadro(int id, int segundos = 30)
+    public static List<float> TemposDeQuadro(int id, int segundos = 30) { long ultimo; return TemposDeQuadro(id, segundos, 0, out ultimo); }
+
+    // "desde": só os quadros depois desse instante; "ultimo" devolve o do mais novo, para continuar dali.
+    static List<float> TemposDeQuadro(int id, int segundos, long desde, out long ultimo)
     {
         var tempos = new List<float>();
+        ultimo = desde;
         if (quadros == null || quadros.ReadInt64(Medido) != id) return tempos;
         long total = quadros.ReadInt64(Contagem), agora = Stopwatch.GetTimestamp(), seguinte = 0;
         for (long i = total - 1; i >= 0 && i > total - MaxQuadros; i--)
@@ -368,7 +378,8 @@ static partial class Sistema
             long t = quadros.ReadInt64(Inicio + i % MaxQuadros * 8);
             if (agora - t > segundos * Stopwatch.Frequency || seguinte != 0 && t > seguinte) break;
             if (seguinte == 0 && agora - t > Stopwatch.Frequency) break;
-            if (seguinte != 0) tempos.Add((seguinte - t) * 1000f / Stopwatch.Frequency);
+            if (seguinte == 0) ultimo = Math.Max(desde, t); else tempos.Add((seguinte - t) * 1000f / Stopwatch.Frequency);
+            if (t <= desde) break;
             seguinte = t;
         }
         tempos.Reverse();
@@ -488,7 +499,12 @@ static partial class Sistema
             LigarFonte(sessao, "783aca0a-790e-4d7f-8451-aa850511c6b9", ulong.MaxValue, 1);
             LigarFonte(sessao, kernel.ToString(), 0x8000000, 184);
             if (direct != 0) return direct;
-            new Thread(() => { while (!dono.WaitForExit(1000) && quadros.ReadInt32(PararMedidor) == 0) { } ControlTraceW(0, NomeFps, OpcoesDaSessao(), 1); }) { IsBackground = true }.Start();
+            new Thread(() =>
+            {
+                do quadros.Write(Batida, Stopwatch.GetTimestamp()); while (!dono.WaitForExit(1000) && quadros.ReadInt32(PararMedidor) == 0);
+                quadros.Write(Batida, 0L);
+                ControlTraceW(0, NomeFps, OpcoesDaSessao(), 1);
+            }) { IsBackground = true }.Start();
             Enxugar();
             var bytes = new byte[16];
             var guidKernel = kernel.ToByteArray();

@@ -1,5 +1,8 @@
 // Teste sem efeito no sistema: só lê as listas, grava numa chave própria e fecha um processo criado aqui.
-// & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /codepage:65001 /r:System.IO.Compression.dll /main:Teste /out:Teste.exe Teste.cs Otimizador.cs Extras.cs Turbo.cs Jogo.cs Prioridade.cs Geral.cs Monitor.cs Temperatura.cs Vigia.cs Tela.cs ; .\Teste.exe
+// Partes que podem rodar ao mesmo tempo: sem argumento (geral); --estado (quedas, recusas e arquivos estragados); --janela (janela pequena, botão e avisos);
+// --longo (uso prolongado; melhor sozinho, porque mede o processador);
+// uma pasta (telas, com imagens); uma pasta e 125 ou 150 (as mesmas telas com esse zoom do Windows).
+// & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /codepage:65001 /r:System.IO.Compression.dll /main:Teste /out:Teste.exe Teste.cs Otimizador.cs Extras.cs Turbo.cs Jogo.cs Prioridade.cs Geral.cs Monitor.cs Temperatura.cs Vigia.cs Tela.cs Resultado.cs ; .\Teste.exe
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -35,7 +38,14 @@ static class Teste
     static int Ps(string comando, string entrada)
     {
         var info = new ProcessStartInfo("powershell.exe", "-NoProfile -Command \"" + comando + "\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true };
-        using (var p = Process.Start(info)) { p.StandardInput.Write(entrada); p.StandardInput.Close(); p.WaitForExit(); return p.ExitCode; }
+        using (var p = Process.Start(info))
+        {
+            var bytes = Console.InputEncoding.GetBytes(entrada); // direto, porque com o console em UTF-8 o Write põe uma marca no começo e estraga a primeira linha
+            p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+            p.StandardInput.BaseStream.Close();
+            p.WaitForExit();
+            return p.ExitCode;
+        }
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr dentro, IntPtr depois, string classe, string titulo);
@@ -122,6 +132,10 @@ static class Teste
             bool antes = Sistema.JogosEmUso().Contains(nome);
             Sistema.NotarTelaCheia(p.MainWindowHandle);
             var emUso = Sistema.JogosEmUso();
+            string url = Path.Combine(Sistema.Pasta, "a.url");
+            bool abrirUrl, abrirLnk, abrirExe;
+            string peloUrl = Sistema.JogoPeloAtalho(url, out abrirUrl), peloLnk = Sistema.JogoPeloAtalho(lnk, out abrirLnk), peloExe = Sistema.JogoPeloAtalho(@"C:\outro.exe", out abrirExe);
+            Verificar(peloUrl == nome && abrirUrl && peloLnk == nome && !abrirLnk && peloExe == null && abrirExe, "atalho de loja ou com parâmetros não fecha o jogo em tela cheia");
             Verificar(!antes && emUso.Contains(nome) && Sistema.AbertosTurbo().Any(i => i.Nome == nome) && !Sistema.AbertosTurbo(emUso).Any(i => i.Nome == nome), "turbo não fecha o jogo em tela cheia");
         }
         finally { p.Kill(); p.WaitForExit(); for (int i = 0; i < 20 && File.Exists(exe); i++) try { File.Delete(exe); } catch (UnauthorizedAccessException) { Thread.Sleep(100); } }
@@ -211,26 +225,536 @@ static class Teste
         var comparar = todos.FirstOrDefault(i => i.Uso.Contains(" MB"));
         if (comparar != null)
         {
-            long mb = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(comparar.Exe)).Sum(p => p.WorkingSet64) >> 20, lido = long.Parse(System.Text.RegularExpressions.Regex.Match(comparar.Uso, @"(\d+) MB").Groups[1].Value);
+            long mb = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(comparar.Exe)).Sum(p => Privada(p.Id)) >> 20, lido = long.Parse(System.Text.RegularExpressions.Regex.Match(comparar.Uso, @"(\d+) MB").Groups[1].Value);
             Verificar(Math.Abs(mb - lido) <= Math.Max(20, mb / 5), "uso bate com o do Windows (" + comparar.Nome + ": " + lido + " e " + mb + " MB)");
         }
         var travado = new Item { Nome = "x", Chave = "x", Trava = "é driver" };
         Verificar(Sistema.RemoverPartidas(new List<Item> { travado }) == "x: é driver", "driver e parte do Windows nunca são removidos");
     }
 
+    // Medição de verdade, mas sem ligar o turbo: a troca é só uma função vazia.
+    static void TestarResultado()
+    {
+        Verificar(Sistema.ResumoResultado() == "" && Sistema.TextoFps().Contains("medido sozinho"), "sem resultado antes do primeiro turbo");
+        string texto = Sistema.ComResultado(true, () => "feito");
+        Console.WriteLine("       " + texto.Replace("\n", "\n       "));
+        Verificar(texto.StartsWith("feito") && texto.Contains("quadros por segundo") && texto.Contains("pior 1%") && texto.Contains("RAM livre"), "medir antes e depois");
+        Sistema.SalvarLinhas("resultado.txt", new[] { "30/12/2026 10:00", "61|31|72.4|900|210", "301|227|4|3200|120", "170" });
+        texto = Sistema.ResumoResultado();
+        Verificar(texto.Contains("61 → 301 (+393%)") && texto.Contains("72% → 4%") && texto.Contains("0,9 GB → 3,1 GB") && texto.Contains("área de trabalho: 170 MB") && texto.Contains("210 → 120"), "resumo do ganho");
+        string quando;
+        Verificar(string.Join(" ", Sistema.Medidas(out quando).Select(m => m.Ganho)) == "1 1 1 1 1 1" && quando == "30/12/2026 10:00", "tabela mostra o que melhorou");
+        // Com o turbo já ligado, o "antes" guardado é mantido.
+        Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado" });
+        Verificar(Sistema.ComResultado(false, () => "").Contains("72% →"), "modo jogo depois do turbo mantém a medida de antes");
+        File.Delete(Path.Combine(Sistema.Pasta, "turbo.txt"));
+        Sistema.SalvarLinhas("resultado.txt", new[] { "x", "1|2", "" });
+        Verificar(Sistema.ResumoResultado() == "", "arquivo de resultado estragado não derruba a tela");
+        Sistema.SalvarLinhas("resultado.txt", new[] { "30/12/2026 10:00", "200|100|5|900|210", "204|108|4|900|210" });
+        Verificar(System.Text.RegularExpressions.Regex.Matches(Sistema.ResumoResultado(), "dentro da margem").Count == 2 && string.Join(" ", Sistema.Medidas(out quando).Select(m => m.Ganho)) == "0 0 0 0 0", "diferença pequena não é vendida como ganho");
+        File.Delete(Path.Combine(Sistema.Pasta, "resultado.txt"));
+
+        var h = new Sistema.Histograma();
+        h.Somar(Enumerable.Range(0, 1000).Select(i => i % 100 == 99 ? 50f : 10f).Concat(new[] { 30000f }));
+        Verificar(Math.Abs(h.Fps - 96.2) < 0.2 && Math.Abs(h.Pior - 20) < 0.2 && h.Quadros == 1000, "FPS da partida, sem contar o tempo fora do jogo");
+        // Partida inteira pela memória compartilhada, lida em pedaços como faz o relógio da janela: nenhum quadro repetido nem perdido.
+        int eu = Process.GetCurrentProcess().Id;
+        Sistema.AnotarPartida(eu, "com");
+        int mandados = 0;
+        for (int volta = 0; volta < 4; volta++)
+        {
+            for (int i = 0; i < 20; i++) { Sistema.AnotarQuadro(eu, Stopwatch.GetTimestamp(), false); mandados++; Thread.Sleep(5); }
+            Sistema.AnotarPartida(eu, "com");
+        }
+        Verificar(Sistema.QuadrosDaPartida == mandados - 1, // o primeiro só marca o começo
+            "partida conta cada quadro uma vez (" + Sistema.QuadrosDaPartida + " de " + mandados + ")");
+        Verificar(Sistema.FecharPartida() == "" && Sistema.LerLinhas("fps.txt").Length == 0, "partida curta não entra no histórico");
+        Sistema.SalvarLinhas("fps.txt", new[] { "jogo|sem|50|20|600", "jogo|com|60|30|600", "jogo|com|90|60|1200", "outro|com|100|80|100" });
+        Verificar(Sistema.ResumoFps() == "outro: com turbo 100 FPS (pior 1%: 80)\njogo: sem turbo 50 FPS (pior 1%: 20) → com turbo 80 FPS (pior 1%: 50), +60%", "comparar as partidas com e sem turbo");
+        File.Delete(Path.Combine(Sistema.Pasta, "fps.txt"));
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassNameW(IntPtr janela, System.Text.StringBuilder nome, int tamanho);
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessageW(IntPtr janela, int mensagem, IntPtr w, IntPtr l);
+
+    // Memória só do processo, pelo contador do Windows que o Gerenciador de Tarefas mostra.
+    static long Privada(int id)
+    {
+        using (var b = new System.Management.ManagementObjectSearcher("SELECT WorkingSetPrivate FROM Win32_PerfRawData_PerfProc_Process WHERE IDProcess=" + id))
+            return b.Get().Cast<System.Management.ManagementObject>().Sum(o => Convert.ToInt64(o["WorkingSetPrivate"]));
+    }
+
+    [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr processo, int tipo, int[] valores, int tamanho);
+
+    // O que pode deixar o PC em estado ruim: quedas no meio, recusa do administrador e arquivos estragados.
+    static void TestarEstado()
+    {
+        string eu = Application.ExecutablePath, id = Process.GetCurrentProcess().Id.ToString(), tmp = Path.GetTempPath();
+        Directory.CreateDirectory(Sistema.Pasta);
+        Func<string, string> em = a => Path.Combine(Sistema.Pasta, a);
+
+        // Derrubado no meio de uma gravação, 25 vezes: o arquivo de controle sempre fica inteiro.
+        int inteiros = 0, lidos = 0;
+        var sorte = new Random(1);
+        for (int i = 0; i < 25; i++)
+        {
+            using (var p = Process.Start(new ProcessStartInfo(eu, "--gravar \"" + Sistema.Pasta + "\"") { UseShellExecute = false, CreateNoWindow = true })) { Thread.Sleep(150 + sorte.Next(60)); p.Kill(); p.WaitForExit(); }
+            if (!File.Exists(em("turbo.txt"))) continue;
+            var l = File.ReadAllLines(em("turbo.txt"));
+            lidos++;
+            if (l.Length == 501 && l[500] == "fim" && l.Take(500).Distinct().Count() == 1) inteiros++;
+        }
+        Verificar(lidos > 20 && inteiros == lidos, "derrubado no meio da gravação, o arquivo fica inteiro (" + inteiros + " de " + lidos + ")");
+        // Enquanto um grava, o outro nunca vê o arquivo sumir: a guarda acharia que o turbo acabou.
+        int sumiu = 0, pela_metade = 0;
+        bool fim = false;
+        var olhar = System.Threading.Tasks.Task.Run(() => { while (!fim) { if (!File.Exists(em("turbo.txt"))) sumiu++; int n = Sistema.LerLinhas("turbo.txt").Length; if (n != 2 && n != 501) pela_metade++; } });
+        for (int i = 0; i < 300; i++) Sistema.SalvarLinhas("turbo.txt", new[] { "a", "b" });
+        fim = true;
+        olhar.Wait();
+        Verificar(sumiu == 0 && pela_metade == 0, "o arquivo nunca some nem aparece pela metade durante a troca");
+        File.Delete(em("turbo.txt"));
+
+        // Recusa do administrador ao ligar: nada mudou, e o que estava anotado de antes fica igual.
+        Func<string> plano = () => { using (var p = Process.Start(new ProcessStartInfo("powercfg.exe", "/getactivescheme") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })) return System.Text.RegularExpressions.Regex.Match(p.StandardOutput.ReadToEnd(), "[0-9a-fA-F-]{36}").Value; };
+        string planoAntes = plano();
+        bool animava = Sistema.Recursos().Single(i => i.Nome == "Animações das janelas").Ativo;
+        int pedidos = 0;
+        Sistema.AbrirAdmin = i => { pedidos++; throw new System.ComponentModel.Win32Exception(1223); };
+        Func<Action, bool> recusou = a => { try { a(); return false; } catch (System.ComponentModel.Win32Exception) { return true; } };
+        Func<bool> igual = () => plano() == planoAntes && Sistema.Recursos().Single(i => i.Nome == "Animações das janelas").Ativo == animava;
+        Verificar(recusou(() => Sistema.LigarTurbo(new List<Item>())) && pedidos == 1 && !Sistema.TurboLigado && !File.Exists(em("turbo.txt")) && igual(), "recusar o administrador ao ligar não muda nada");
+        var antigo = new[] { planoAntes, "Desativado", "Fax" };
+        Sistema.SalvarLinhas("turbo.txt", antigo);
+        var data = DateTime.Now.AddYears(-1);
+        File.SetLastWriteTime(em("turbo.txt"), data);
+        Verificar(recusou(() => Sistema.LigarTurbo(new List<Item>(), true)) && Sistema.LerLinhas("turbo.txt").SequenceEqual(antigo) && Math.Abs((File.GetLastWriteTime(em("turbo.txt")) - data).TotalSeconds) < 2 && igual(), "recusar mantém a anotação de antes, sem serviços a mais");
+        // O modo jogo inteiro, recusado: nem jogo, nem área de trabalho, nem resolução.
+        File.Delete(em("turbo.txt"));
+        Verificar(recusou(() => Sistema.Jogar(@"C:\nao existe\j.exe", new List<Item>(), "nenhum")) && !Sistema.ModoJogo && !Sistema.TurboLigado && Sistema.AreaDeTrabalhoAberta && !File.Exists(em("resolucao.txt")) && !File.Exists(em("prioridades.txt")) && igual(), "recusar no modo jogo não deixa nada pela metade");
+        // Recusa ao encerrar, com um serviço que ficou parado: o turbo continua ligado e dá para tentar de novo.
+        string parado = System.ServiceProcess.ServiceController.GetServices().First(s => s.Status == System.ServiceProcess.ServiceControllerStatus.Stopped && s.StartType == System.ServiceProcess.ServiceStartMode.Manual).ServiceName;
+        antigo = new[] { planoAntes, "Desativado", parado };
+        Sistema.SalvarLinhas("turbo.txt", antigo);
+        pedidos = 0;
+        Verificar(recusou(() => Sistema.DesligarTurbo()) && pedidos == 1 && Sistema.TurboLigado && Sistema.LerLinhas("turbo.txt").SequenceEqual(antigo), "recusar ao encerrar mantém o turbo ligado, inteiro");
+
+        // O PC desliga com o turbo ligado: energia e animações já voltam; os serviços ficam anotados para depois.
+        Sistema.DevolverAoDesligar();
+        Verificar(string.Join("|", Sistema.LerLinhas("turbo.txt")) == "|Desativado|" + parado && plano() == planoAntes, "ao desligar o PC, energia e animações voltam e os serviços ficam anotados");
+        Sistema.DevolverAoDesligar();
+        Verificar(string.Join("|", Sistema.LerLinhas("turbo.txt")) == "|Desativado|" + parado, "devolver duas vezes não muda nada");
+
+        // Todos os arquivos vazios, com zeros (queda de energia), com lixo e de versões antigas: nada pode dar erro.
+        var arquivos = new[] { "turbo.txt", "modojogo.txt", "jogos.txt", "prioridades.txt", "resolucao.txt", "placa.txt", "resultado.txt", "fps.txt", "fechados.txt", "excecoes.txt", "fechar.txt", "botao.txt", "monitor.txt", "pontos.txt", "servicos-desligados.txt" };
+        var conteudos = new Dictionary<string, byte[]> { { "vazio", new byte[0] }, { "zeros", new byte[300] }, { "lixo", Enumerable.Range(0, 600).Select(i => (byte)(i * 37 % 256)).ToArray() },
+            { "antigo", System.Text.Encoding.UTF8.GetBytes("C:\\a<b>\"|?*|1280 x 720, 60 Hz|cheia\r\n|||||\r\n-1|x|9999999999999|NaN|jogo|x\r\n123|456|Normal|2|outro|velho\r\n") } };
+        foreach (var c in conteudos)
+        {
+            foreach (var a in arquivos) File.WriteAllBytes(em(a), c.Value);
+            string erro = "";
+            Action<string, Action> passo = (nome, a) => { try { a(); } catch (Exception x) { erro += " " + nome + ": " + x.GetType().Name + " " + x.Message; } };
+            string quando;
+            passo("jogos", () => { Sistema.Jogos().ForEach(x => Path.GetFileName(x)); Sistema.JogosEmUso(); Sistema.TelaDoJogo("x"); });
+            passo("jogo aberto", () => { Path.GetFileName(Sistema.JogoAberto); Sistema.JogoApareceu(); var t = Sistema.TelaPendente; Sistema.EncherTela(); });
+            passo("resultado", () => { Sistema.Medidas(out quando); Sistema.ResumoResultado(); Sistema.TextoFps(); });
+            passo("listas", () => { Sistema.Excecoes(); Sistema.Reabertos(); Sistema.Pontos(); Sistema.ServicosTurbo(true); });
+            passo("botão", () => { using (var b = new BotaoDesligar()) b.Salvar(); });
+            passo("prioridades", () => { Sistema.ResumoPrioridade(); Sistema.RestaurarPrioridades(); });
+            passo("turbo", () => { var t = Sistema.TurboLigado; Sistema.ParadosPeloTurbo(); Sistema.DevolverAoDesligar(); });
+            passo("encerrar", () => { string f = Sistema.EncerrarModoJogo(); if (f != "") throw new Exception(f); });
+            passo("desligar", () => Sistema.DesligarTurbo());
+            passo("lembrar", () => { Sistema.LembrarJogo(@"C:\j.exe"); if (Sistema.Jogos()[0] != @"C:\j.exe") throw new Exception("não lembrou"); });
+            Verificar(erro == "" && !Sistema.ModoJogo && !Sistema.TurboLigado && plano() == planoAntes, "arquivos com conteúdo " + c.Key + " não dão erro" + erro);
+            foreach (var a in arquivos) File.Delete(em(a));
+        }
+        // Só de leitura ou preso: uma falha não impede os outros passos de voltar.
+        Sistema.SalvarLinhas("modojogo.txt", new[] { "x" });
+        Sistema.SalvarLinhas("prioridades.txt", new[] { "x" });
+        using (File.Open(em("prioridades.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            string f = Sistema.EncerrarModoJogo();
+            Verificar(f != "" && !Sistema.ModoJogo, "uma falha ao encerrar o modo jogo é avisada e não impede o resto");
+        }
+        File.Delete(em("prioridades.txt"));
+
+        Sistema.AbrirAdmin = Process.Start; // até aqui, nada podia pedir administrador de verdade
+
+        // Prioridades: quem já estava em economia volta para ela, e o que um programa rebaixado abriu também volta ao normal.
+        string pai = "otimizador-pai2-" + id, aux = "otimizador-aux2-" + id;
+        File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), tmp + pai + ".exe"); File.Copy(Path.Combine(Environment.SystemDirectory, "PING.EXE"), tmp + aux + ".exe");
+        var economico = Process.Start(new ProcessStartInfo(eu, "--dormir") { UseShellExecute = false, CreateNoWindow = true });
+        try
+        {
+            SetProcessInformation(economico.Handle, 4, new[] { 1, 1, 1 }, 12);
+            SetProcessInformation(economico.Handle, 0, new[] { 3 }, 4);
+            Func<int[]> estado = () => { int[] m = { 0 }, e = { 1, 0, 0 }; GetProcessInformation(economico.Handle, 0, m, 4); GetProcessInformation(economico.Handle, 4, e, 12); economico.Refresh(); return new[] { m[0], e[1], e[2], (int)economico.PriorityClass }; };
+            var antes = estado();
+            var p = Process.Start(new ProcessStartInfo(tmp + pai + ".exe", "/c \"ping -n 3 127.0.0.1 >nul & \"" + tmp + aux + ".exe\" -n 60 127.0.0.1\"") { UseShellExecute = false, CreateNoWindow = true });
+            Thread.Sleep(300);
+            bool aceitou = Sistema.Priorizar(economico, "outro") && Sistema.Priorizar(p, "outro");
+            var durante = estado();
+            for (int i = 0; i < 60 && Process.GetProcessesByName(aux).Length == 0; i++) Thread.Sleep(100);
+            var filho = Process.GetProcessesByName(aux).Single();
+            bool nasceuBaixo = filho.PriorityClass == ProcessPriorityClass.BelowNormal;
+            Sistema.RestaurarPrioridades();
+            filho.Refresh(); p.Refresh();
+            Verificar(aceitou && antes[0] == 3 && durante[0] == 2 && estado().SequenceEqual(antes), "programa que já economizava volta a economizar (" + string.Join("/", antes) + " e " + string.Join("/", estado()) + ")");
+            Verificar(nasceuBaixo && filho.PriorityClass == ProcessPriorityClass.Normal && p.PriorityClass == ProcessPriorityClass.Normal, "o que foi aberto durante o jogo por um programa rebaixado também volta ao normal");
+        }
+        finally
+        {
+            economico.Kill();
+            foreach (var p in Process.GetProcessesByName(pai).Concat(Process.GetProcessesByName(aux))) try { p.Kill(); p.WaitForExit(); } catch (InvalidOperationException) { }
+            File.Delete(tmp + pai + ".exe"); File.Delete(tmp + aux + ".exe");
+        }
+
+        // Placa de vídeo do jogo: grava, desfaz, respeita a sua escolha e o que você mudou no meio.
+        const string placas = @"Software\Microsoft\DirectX\UserGpuPreferences";
+        string jogo = em("jogo da placa.exe");
+        File.WriteAllText(jogo, "");
+        Func<string> placa = () => { using (var k = Registry.CurrentUser.OpenSubKey(placas)) return k == null ? null : (string)k.GetValue(jogo); };
+        Action<string> por = v => { using (var k = Registry.CurrentUser.CreateSubKey(placas)) k.SetValue(jogo, v); };
+        bool haviaChave = Registry.CurrentUser.OpenSubKey(placas) != null;
+        try
+        {
+            Sistema.PreferirPlaca(jogo);
+            string gravada = placa();
+            Sistema.DevolverPlaca();
+            bool sumiuPlaca = placa() == null;
+            por("SwapEffectUpgradeEnable=1;");
+            Sistema.PreferirPlaca(jogo);
+            string junto = placa();
+            Sistema.DevolverPlaca();
+            string voltou = placa();
+            por("GpuPreference=1;");
+            Sistema.PreferirPlaca(jogo);
+            bool respeitou = placa() == "GpuPreference=1;" && !File.Exists(em("placa.txt"));
+            por("GpuPreference=0;");
+            Sistema.PreferirPlaca(jogo);
+            por("GpuPreference=1;");
+            Sistema.DevolverPlaca();
+            Verificar(gravada == "GpuPreference=2;" && sumiuPlaca && junto == "SwapEffectUpgradeEnable=1;GpuPreference=2;" && voltou == "SwapEffectUpgradeEnable=1;" && respeitou && placa() == "GpuPreference=1;", "placa de vídeo do jogo volta ao que era e respeita a sua escolha");
+        }
+        finally { using (var k = Registry.CurrentUser.OpenSubKey(placas, true)) if (k != null) k.DeleteValue(jogo, false); if (!haviaChave) Registry.CurrentUser.DeleteSubKey(placas, false); }
+
+        Verificar(new[] { @"\Device\HarddiskVolume3\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe", @"\Device\HarddiskVolume3\Users\a\AppData\Local\BraveSoftware\Update\BraveUpdate.exe", @"C:\Program Files (x86)\Google\GoogleUpdater\160.0.8193.0\updater.exe" }.All(Sistema.Atualizador)
+            && !new[] { @"C:\Jogos\updater.exe", @"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe", @"C:\Program Files\Google\Chrome\Application\chrome.exe", @"C:\Windows\System32\wuauclt.exe", "" }.Any(Sistema.Atualizador), "só os atualizadores dos navegadores são segurados");
+        Verificar(new[] { "AnyDesk", "TeamViewer", "UltraViewer_Desktop" }.All(Sistema.Essencial) && !Sistema.Essencial("anydeal"), "nunca fechar acesso remoto");
+        Verificar(Sistema.LerData("") == null && Sistema.LerData("lixo") == null && Sistema.LerData("20251202000000.000000+000") == new DateTime(2025, 12, 2), "peça sem data não some da visão geral, e a data não cai um dia");
+        Verificar(Sistema.NumerosBios("FH", new[] { "ALASKA - 1072009", "FH", "American Megatrends - 5001B" }, 5, 27) == "5.27, ALASKA - 1072009, American Megatrends - 5001B"
+            && Sistema.NumerosBios("1.2", new[] { "DELL   - 1", null, "1.2", "DELL - 1" }, 255, 255) == "DELL - 1" && Sistema.NumerosBios("x", null, 0, 0) == "", "numeração completa da BIOS");
+
+        // Todas as políticas de verdade, espelhadas numa chave deste teste: aplicar grava exatamente cada valor, e desfazer não deixa nenhum.
+        var politicas = Sistema.PoliticasET();
+        string funcoes = Sistema.Funcoes.Replace(@"HKLM:\", @"HKCU:\" + Chave + @"\Espelho\");
+        Func<string[], object> espelho = v => { using (var k = Registry.CurrentUser.OpenSubKey(Chave + @"\Espelho\" + v[0])) return k == null ? null : k.GetValue(v[1]); };
+        var valores = politicas.SelectMany(i => i.Valores).ToList();
+        try
+        {
+            Ps("Invoke-Expression ([Console]::In.ReadToEnd())", funcoes + string.Join("\n", politicas.Select(i => i.Desligar)));
+            var errados = valores.Where(v => !int.Parse(v[2]).Equals(espelho(v))).Select(v => v[1]).ToList();
+            politicas.ForEach(i => Sistema.Examinar(i, "Enterprise", espelho, v => null, () => false));
+            bool lidas = politicas.All(i => !i.Ativo);
+            Ps("Invoke-Expression ([Console]::In.ReadToEnd())", funcoes + string.Join("\n", politicas.Select(i => i.Ligar)));
+            var sobraram = valores.Where(v => espelho(v) != null).Select(v => v[1]).ToList();
+            politicas.ForEach(i => Sistema.Examinar(i, "Enterprise", espelho, v => null, () => false));
+            Verificar(errados.Count == 0 && lidas && sobraram.Count == 0 && politicas.All(i => i.Ativo), valores.Count + " valores de políticas: aplicar, ler e desfazer batem com o registro" + string.Join(", ", errados.Concat(sobraram)));
+        }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(Chave, false); }
+
+        // Limpeza: cada pasta que ela esvazia, uma a uma, tem de estar entre as previstas.
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData).ToLower(), win = Environment.GetFolderPath(Environment.SpecialFolder.Windows).ToLower();
+        var alvos = Sistema.Limpeza().SelectMany(i => System.Text.RegularExpressions.Regex.Matches(i.Comando, "LimparPasta '((?:[^']|'')+)'").Cast<System.Text.RegularExpressions.Match>().Select(m => m.Groups[1].Value.Replace("''", "'").ToLower().TrimEnd('\\'))).ToList();
+        var previstas = new[] { @"^" + System.Text.RegularExpressions.Regex.Escape(win) + @"\\(temp|softwaredistribution\\download|logs\\(cbs|dism|mosetup|windowsupdate))$", @"\\programdata\\microsoft\\windows\\wer\\report(archive|queue)$",
+            "^" + System.Text.RegularExpressions.Regex.Escape(local) + @"\\(crashdumps|microsoft\\windows\\wer|(bravesoftware\\brave-browser|microsoft\\edge|google\\chrome)\\user data\\[^\\]+\\(cache|code cache|gpucache))$" };
+        var deFora = alvos.Where(a => a != Path.GetTempPath().ToLower().TrimEnd('\\') && !previstas.Any(p => System.Text.RegularExpressions.Regex.IsMatch(a, p))).ToList();
+        Verificar(alvos.Count > 8 && deFora.Count == 0, "limpeza só mexe nas " + alvos.Count + " pastas previstas" + string.Join(", ", deFora));
+
+        // Recuperar pela cópia: uma tarefa e um atalho removidos voltam iguais.
+        string nomeT = "OtimizadorCopia" + id;
+        dynamic agenda = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+        agenda.Connect();
+        string inicioPasta = Environment.GetFolderPath(Environment.SpecialFolder.Startup), lnk = Path.Combine(inicioPasta, nomeT + ".lnk");
+        try
+        {
+            dynamic d = agenda.NewTask(0), a = d.Actions.Create(0);
+            a.Path = @"C:\Windows\System32\cmd.exe"; a.Arguments = "/c exit";
+            agenda.GetFolder("\\").RegisterTaskDefinition(nomeT, d, 2, null, null, 3, null);
+            dynamic atalho = ((dynamic)Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"))).CreateShortcut(lnk);
+            atalho.TargetPath = @"C:\Windows\System32\cmd.exe"; atalho.Arguments = "/c exit"; atalho.Save();
+            byte[] original = File.ReadAllBytes(lnk);
+            Func<List<Item>> meus = () => Sistema.Partidas().Where(i => i.Nome == nomeT).ToList();
+            var t = meus().Single(i => i.Chave == "\\" + nomeT);
+            t.Copiar();
+            agenda.GetFolder("\\").DeleteTask(nomeT, 0);
+            string aviso = Sistema.RemoverPartidas(meus()); // sobrou o atalho
+            bool saiu = meus().Count == 0;
+            string removidos = em("removidos"), xml = Directory.GetFiles(removidos, "*.xml").Single(), copia = Directory.GetFiles(removidos, "*.lnk").Single();
+            using (var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/create /tn \"" + nomeT + "\" /xml \"" + xml + "\"") { UseShellExecute = false, CreateNoWindow = true })) p.WaitForExit();
+            File.Copy(copia, lnk);
+            var voltaram = meus();
+            Verificar(saiu && aviso.StartsWith("Removidos: 1") && voltaram.Count == 2 && voltaram.All(i => i.Exame.Contains("cmd.exe /c exit")) && File.ReadAllBytes(lnk).SequenceEqual(original), "tarefa e atalho removidos voltam pela cópia");
+        }
+        finally { try { agenda.GetFolder("\\").DeleteTask(nomeT, 0); } catch (Exception) { } File.Delete(lnk); }
+    }
+
+    [DllImport("user32.dll")] static extern int GetGuiResources(IntPtr processo, int tipo);
+
+    // Horas de uso em um minuto: relê as telas e entra e sai do modo jogo sem parar. O que cresce a cada volta apareceria aqui.
+    static void TestarUsoLongo()
+    {
+        Application.EnableVisualStyles();
+        System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = false;
+        SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+        Action<int> bombear = ms => { for (var w = Stopwatch.StartNew(); w.ElapsedMilliseconds < ms; Thread.Sleep(10)) Application.DoEvents(); };
+        var eu = Process.GetCurrentProcess();
+        var vigia = new Mutex(true, "Local\\OtimizadorVigia"); // para o relógio da janela achar que já há um vigia
+        var j = new Janela { LerPontosAoAbrir = false };
+        j.Show();
+        var abas = j.Controls.OfType<TabControl>().Single();
+        // Fora as que abrem o PowerShell ou o winget: levariam o minuto inteiro em poucas voltas.
+        var telas = abas.TabPages.Cast<TabPage>().Where(t => ((Pagina)t.Tag).Renovar != null && !Regex(t.Text, "Desinstalar|Ajustes|Limpeza|risco|Restaura")).ToList();
+        Func<double[]> medir = () =>
+        {
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            eu.Refresh();
+            return new double[] { eu.PrivateMemorySize64 >> 20, eu.HandleCount, GetGuiResources(eu.Handle, 0), GetGuiResources(eu.Handle, 1), eu.Threads.Count };
+        };
+        int voltas = 0;
+        Action<double> usar = segundos =>
+        {
+            for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < segundos; voltas++)
+            {
+                var t = telas[voltas % telas.Count];
+                abas.SelectedTab = t;
+                var p = (Pagina)t.Tag;
+                bombear(30);
+                for (var espera = Stopwatch.StartNew(); (p.Ocupada || p.Renovando) && espera.Elapsed.TotalSeconds < 15;) bombear(20);
+                var lendo = p.Renovar();
+                for (var espera = Stopwatch.StartNew(); !lendo.IsCompleted && espera.Elapsed.TotalSeconds < 15;) bombear(20);
+                j.MostrarJogos();
+                j.Flutuante.Mostrar(voltas % 2 == 0);
+                if (voltas % 4 == 0) { Sistema.SalvarLinhas("modojogo.txt", new[] { "teste" }); j.MostrarModoJogo(); Sistema.EncerrarModoJogo(); j.MostrarModoJogo(); }
+            }
+        };
+        usar(20);
+        var antes = medir();
+        int aquecer = voltas;
+        usar(30);
+        var depois = medir();
+        Console.WriteLine("       " + (voltas - aquecer) + " voltas. Memória " + antes[0] + " > " + depois[0] + " MB, identificadores " + antes[1] + " > " + depois[1] + ", desenho " + antes[2] + " > " + depois[2] + ", janelas " + antes[3] + " > " + depois[3] + ", linhas " + antes[4] + " > " + depois[4]);
+        Verificar(voltas - aquecer > 20 && depois[0] - antes[0] < 12 && depois[1] - antes[1] < 60 && depois[2] - antes[2] < 25 && depois[3] - antes[3] < 25, "uso prolongado não acumula memória nem recursos do Windows");
+        j.Flutuante.Mostrar(false);
+        abas.SelectedIndex = 0;
+        bombear(3000);
+        Func<double> processador = () => { eu.Refresh(); var c = eu.TotalProcessorTime; var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 8) { Application.DoEvents(); Thread.Sleep(15); } eu.Refresh(); return (eu.TotalProcessorTime - c).TotalMilliseconds / w.Elapsed.TotalMilliseconds / Environment.ProcessorCount * 100; };
+        double aberto = processador();
+        j.Hide();
+        double escondido = processador();
+        Console.WriteLine("       processador do PC usado: " + aberto.ToString("N2") + "% com a janela aberta, " + escondido.ToString("N2") + "% escondida perto do relógio");
+        Verificar(aberto < 2 && escondido < 1, "parado, o Otimizador quase não usa o processador");
+        vigia.Dispose();
+    }
+    static bool Regex(string texto, string padrao) { return System.Text.RegularExpressions.Regex.IsMatch(texto, padrao); }
+
+    // Janela pequena, botão na borda, confirmação e aviso de abrindo. Não para a área de trabalho nem liga o turbo de verdade.
+    static void TestarJanela()
+    {
+        Application.EnableVisualStyles();
+        System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = false;
+        SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+        Action<int> bombear = ms => { for (var w = Stopwatch.StartNew(); w.ElapsedMilliseconds < ms; Thread.Sleep(10)) Application.DoEvents(); };
+        const System.Reflection.BindingFlags dentro = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var j = new Janela { LerPontosAoAbrir = false };
+        var vigia = new Mutex(true, "Local\\OtimizadorVigia"); // para o relógio da janela achar que já há um vigia
+        Action<bool> modoJogo = sim => { if (sim) Sistema.SalvarLinhas("modojogo.txt", new[] { "teste" }); else Sistema.EncerrarModoJogo(); j.MostrarModoJogo(); };
+        j.Show();
+        bombear(200);
+
+        // Começar normal, maximizada, em outro monitor ou minimizada, e voltar igual.
+        foreach (var tela in Screen.AllScreens)
+        {
+            string onde = Screen.AllScreens.Length > 1 ? " (" + tela.DeviceName.TrimStart('\\', '.') + ")" : "";
+            j.WindowState = FormWindowState.Normal;
+            j.Bounds = new Rectangle(tela.WorkingArea.X + 40, tela.WorkingArea.Y + 30, 1000, 650);
+            bombear(50);
+            var lugar = j.Bounds;
+            modoJogo(true);
+            bool encolheu = j.Width < 700 && !j.MaximizeBox;
+            modoJogo(false);
+            Verificar(encolheu && j.Bounds == lugar && j.MaximizeBox, "janela normal encolhe e volta ao mesmo lugar" + onde);
+            j.WindowState = FormWindowState.Maximized;
+            bombear(50);
+            modoJogo(true);
+            encolheu = j.Width < 700 && j.WindowState == FormWindowState.Normal;
+            modoJogo(false);
+            bool voltou = j.WindowState == FormWindowState.Maximized && Screen.FromControl(j).DeviceName == tela.DeviceName;
+            Verificar(encolheu && voltou && j.RestoreBounds == lugar, "janela maximizada encolhe e volta maximizada" + onde);
+        }
+        // Minimizada: não aparece sozinha por cima do jogo; ao restaurar, está pequena; no fim, volta maximizada como era.
+        j.WindowState = FormWindowState.Minimized;
+        bombear(50);
+        modoJogo(true);
+        bool quieta = j.WindowState == FormWindowState.Minimized;
+        j.Abrir();
+        j.MostrarModoJogo();
+        bool pequena = j.WindowState == FormWindowState.Normal && j.Width < 700;
+        modoJogo(false);
+        Verificar(quieta && pequena && j.WindowState == FormWindowState.Maximized, "minimizada fica quieta, encolhe ao abrir e volta maximizada");
+        j.WindowState = FormWindowState.Minimized;
+        j.Abrir();
+        Verificar(j.WindowState == FormWindowState.Maximized, "abrir pelo ícone devolve a janela maximizada");
+        // O modo jogo começa e acaba com a janela minimizada.
+        j.WindowState = FormWindowState.Minimized;
+        modoJogo(true);
+        modoJogo(false);
+        j.Abrir();
+        j.MostrarModoJogo();
+        Verificar(j.WindowState == FormWindowState.Maximized && j.Controls.OfType<TabControl>().Single().Visible && j.MaximizeBox, "modo jogo que começou e acabou minimizado não muda a janela");
+        // Escondida perto do relógio.
+        j.WindowState = FormWindowState.Normal;
+        j.Bounds = new Rectangle(60, 60, 1000, 650);
+        j.Hide();
+        modoJogo(true);
+        j.Abrir();
+        j.MostrarModoJogo();
+        pequena = j.Visible && j.Width < 700;
+        modoJogo(false);
+        Verificar(pequena && j.Bounds == new Rectangle(60, 60, 1000, 650), "escondida, abre pequena no jogo e volta igual");
+
+        // Aviso de abrindo: some em 1 minuto mesmo que o jogo não seja reconhecido.
+        modoJogo(true);
+        var situacao = j.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<Label>().First(l => l.Text.StartsWith("●"));
+        string abrindo = situacao.Text;
+        var campo = typeof(Janela).GetField("abrindo", dentro);
+        Action<int> passaram = s => { var w = new Stopwatch(); typeof(Stopwatch).GetField("elapsed", dentro).SetValue(w, s * Stopwatch.Frequency); campo.SetValue(j, w); j.MostrarModoJogo(); };
+        passaram(58);
+        string quase = situacao.Text;
+        passaram(61);
+        Verificar(abrindo.StartsWith("● Abrindo") && quase.StartsWith("● Abrindo") && situacao.Text == "● Modo turbo ligado", "aviso de abrindo sai depois de 1 minuto");
+        // Atalho quebrado, atalho de loja e arquivo que sumiu: continua esperando, sem erro.
+        bool semErro = true;
+        foreach (string a in new[] { @"C:\nao existe\x.lnk", @"C:\nao existe\x.url", @"C:\nao existe\x.exe" }) { Sistema.SalvarLinhas("modojogo.txt", new[] { a }); semErro &= !Sistema.JogoApareceu(); }
+        Verificar(semErro, "atalho quebrado ou de loja continua esperando o jogo aparecer");
+        modoJogo(false);
+
+        // Jogo que travou: tirar ou devolver a moldura da janela dele não pode travar o Otimizador junto, senão a área de trabalho não volta.
+        using (var p = Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--travado") { UseShellExecute = false, CreateNoWindow = true }))
+        {
+            for (int i = 0; i < 50 && p.MainWindowHandle == IntPtr.Zero; i++) { Thread.Sleep(50); p.Refresh(); }
+            var janela = p.MainWindowHandle;
+            Sistema.Encher(janela, Screen.PrimaryScreen.Bounds); // ainda responde
+            bool encheu = false;
+            for (int i = 0; i < 10 && !encheu; i++) { Thread.Sleep(50); encheu = Sistema.Encheu(janela, Screen.PrimaryScreen.Bounds); }
+            Thread.Sleep(1200); // já travou
+            var volta = System.Threading.Tasks.Task.Run(() => Sistema.EncerrarModoJogo());
+            bool rapido = volta.Wait(3000);
+            Verificar(encheu && rapido, "jogo travado não prende o encerramento do modo jogo" + (encheu ? "" : " (a janela do teste não encheu a tela)"));
+            p.Kill();
+            volta.Wait();
+        }
+
+        // Botão na borda: em cada monitor, nos quatro lados e nos quatro cantos, sem sair da tela dele.
+        var b = j.Flutuante;
+        b.Mostrar(true);
+        foreach (var tela in Screen.AllScreens)
+        {
+            var w = tela.WorkingArea;
+            string ruins = "";
+            foreach (int x in new[] { 0, 1, 2 }) foreach (int y in new[] { 0, 1, 2 })
+            {
+                if (x == 1 && y == 1) continue;
+                b.Arrastar(new Point(x == 0 ? w.Left : x == 1 ? w.Left + w.Width / 2 : w.Right - 1, y == 0 ? w.Top : y == 1 ? w.Top + w.Height / 2 : w.Bottom - 1));
+                b.Mostrar(true);
+                bool encosta = b.Left == w.Left || b.Right == w.Right || b.Top == w.Top || b.Bottom == w.Bottom;
+                if (!encosta || !w.Contains(b.Bounds) || b.Width < 8 || b.Height < 8) ruins += " " + x + "," + y + "=" + b.Bounds;
+            }
+            Verificar(ruins == "", "botão nos quatro lados e cantos de " + tela.DeviceName.TrimStart('\\', '.') + ruins);
+        }
+        // Monitor que foi desconectado: o botão vai para o principal, no mesmo lado.
+        Sistema.SalvarLinhas("botao.txt", new[] { "sim|1|0.5|\\\\.\\DISPLAY9" });
+        using (var sumido = new BotaoDesligar())
+        {
+            sumido.Mostrar(true);
+            Verificar(Screen.PrimaryScreen.Bounds.Contains(sumido.Bounds) && sumido.Right == Screen.PrimaryScreen.WorkingArea.Right, "monitor desconectado: o botão vai para o principal");
+            sumido.Mostrar(false);
+        }
+
+        // Confirmação: clique duplo faz uma pergunta só; com outra pergunta aberta, não abre uma segunda.
+        Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado" });
+        Func<List<IntPtr>> perguntas = () =>
+        {
+            var l = new List<IntPtr>();
+            for (IntPtr h = IntPtr.Zero; (h = FindWindowExW(IntPtr.Zero, h, "#32770", j.Text)) != IntPtr.Zero;) { int dono; GetWindowThreadProcessId(h, out dono); if (dono == Process.GetCurrentProcess().Id) l.Add(h); }
+            return l;
+        };
+        int maximo = 0, total = 0;
+        bool respondeu = false;
+        using (var espia = new System.Windows.Forms.Timer { Interval = 100, Enabled = true })
+        {
+            int voltas = 0;
+            espia.Tick += (s, e) =>
+            {
+                var abertas = perguntas();
+                maximo = Math.Max(maximo, abertas.Count);
+                if (abertas.Count == 0) { voltas = 0; return; }
+                if (++voltas == 2) { total++; b.AoClicar(); j.Flutuante.AoClicar(); } // clica de novo com a pergunta aberta
+                if (voltas == 5) { respondeu = true; foreach (var h in abertas) PostMessageW(h, 0x111, (IntPtr)7, IntPtr.Zero); }
+            };
+            b.AoClicar();
+            bombear(600);
+        }
+        Verificar(respondeu && maximo == 1 && total == 1 && Sistema.TurboLigado, "clicar de novo com a pergunta aberta não abre outra, e Não mantém o turbo");
+        File.Delete(Path.Combine(Sistema.Pasta, "turbo.txt"));
+        b.Mostrar(false);
+
+        // Arquivos estragados: a janela inteira precisa abrir assim mesmo.
+        foreach (var a in new[] { "modojogo.txt", "jogos.txt", "resolucao.txt", "placa.txt", "resultado.txt", "fps.txt", "excecoes.txt", "botao.txt", "monitor.txt", "turbo.txt" }) File.WriteAllBytes(Path.Combine(Sistema.Pasta, a), new byte[200]);
+        string falha = "";
+        try { using (var outra = new Janela { LerPontosAoAbrir = false }) falha = Sistema.ModoJogo ? "modo jogo ficou ligado" : ""; } catch (Exception x) { falha = x.ToString(); }
+        Verificar(falha == "", "a janela abre com todos os arquivos zerados por uma queda de energia " + falha);
+        foreach (var a in Directory.GetFiles(Sistema.Pasta)) File.Delete(a);
+
+        // O Windows avisa que vai desligar: o modo jogo acaba, energia e animações voltam e nada segura o desligamento.
+        while (j.Ocupado() != null) bombear(50);
+        Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado", "Fax" });
+        Sistema.SalvarLinhas("modojogo.txt", new[] { "teste" });
+        IntPtr pode = SendMessageW(j.Handle, 0x11, IntPtr.Zero, IntPtr.Zero); // vai desligar?
+        bool acabou = !Sistema.ModoJogo;
+        SendMessageW(j.Handle, 0x16, (IntPtr)1, IntPtr.Zero); // está desligando
+        Verificar(pode != IntPtr.Zero && acabou && string.Join("|", Sistema.LerLinhas("turbo.txt")) == "|Desativado|Fax", "desligar o PC no modo jogo devolve tudo sem segurar o Windows");
+        vigia.Dispose();
+    }
+
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--simular") { Environment.ExitCode = Sistema.ServirSimulacao(); return; }
         if (args.Length == 2 && args[0] == "--fps") { Environment.ExitCode = Sistema.ServirFps(int.Parse(args[1])); return; } // aberto pelo painel, como no programa de verdade
         if (args.Length == 1 && args[0] == "--dormir") { new System.Windows.Forms.Form().CreateControl(); Thread.Sleep(30000); return; }
         if (args.Length == 1 && args[0] == "--jogo-falso") { Application.Run(new Form { Text = "Jogo & falso", FormBorderStyle = FormBorderStyle.None, WindowState = FormWindowState.Maximized, Opacity = 0 }); return; }
+        if (args.Length == 1 && args[0] == "--travado") // janela de jogo que para de responder
+        {
+            var f = new Form { Text = "Jogo travado", Size = new Size(700, 520), Opacity = 0.01 };
+            var t = new System.Windows.Forms.Timer { Interval = 300, Enabled = true };
+            t.Tick += (s, e) => { if (f.Width >= Screen.PrimaryScreen.Bounds.Width) Thread.Sleep(15000); };
+            Application.Run(f);
+            return;
+        }
         // Dados numa pasta própria: um Otimizador aberto não vê os arquivos do teste, e as listas do usuário ficam intactas.
         Sistema.Pasta = Path.Combine(Path.GetTempPath(), "otimizador-dados-" + Process.GetCurrentProcess().Id);
         AppDomain.CurrentDomain.ProcessExit += (s, e) => { if (Directory.Exists(Sistema.Pasta)) Directory.Delete(Sistema.Pasta, true); };
+        if (args.Length == 2 && args[0] == "--gravar") { Sistema.Pasta = args[1]; for (int i = 0; ; i++) Sistema.SalvarLinhas("turbo.txt", Enumerable.Repeat((i % 10).ToString(), 500).Concat(new[] { "fim" })); }
+        if (args.Length == 1 && args[0] == "--estado") { TestarEstado(); return; }
+        if (args.Length == 1 && args[0] == "--janela") { TestarJanela(); return; }
+        if (args.Length == 1 && args[0] == "--longo") { TestarUsoLongo(); return; }
+        if (args.Length > 0 && args[0].StartsWith("--")) return; // o relógio da janela tentou abrir o vigia
         if (args.Length > 0) { TestarTelas(args); return; }
         var abertos = Sistema.Abertos();
         Verificar(abertos.Count > 0 && !abertos.Any(i => i.Nome == "explorer" || i.Nome == "svchost" || i.Nome == "Teste"), "abertos sem processos do Windows");
-        Verificar(Sistema.Inicializacao().Count > 0, "lista de inicialização");
         Verificar(Sistema.Recursos().Any(i => i.Ligar != null), "lista de recursos");
         var apps = Sistema.Apps();
         Verificar(apps.Count > 0 && !apps.Any(i => i.Nome.Contains("WindowsStore")), "apps sem a Loja");
@@ -259,25 +783,30 @@ static class Teste
 
         try
         {
-            Sistema.InverterInicio(new Item { Status = "Ativo", Detalhe = "Programa", Chave = Chave, Valor = "p" });
-            Verificar(((byte[])Lido("p"))[0] == 3, "desativar programa");
-            Sistema.InverterInicio(new Item { Status = "Desativado", Detalhe = "Programa", Chave = Chave, Valor = "p" });
-            Verificar(((byte[])Lido("p"))[0] == 2, "reativar programa");
-            Sistema.InverterInicio(new Item { Status = "Ativo", Detalhe = "App da Loja", Chave = Chave, Valor = "State" });
+            Sistema.ItemLoja("x", Chave, 2).Direto(false);
             Verificar((int)Lido("State") == 1, "desativar app da Loja");
+            Sistema.ItemLoja("x", Chave, 1).Direto(true);
+            Verificar((int)Lido("State") == 2, "reativar app da Loja");
             Sistema.InverterRecursos(new[] { Sistema.Registro("r", Chave, "r", "", "") }.ToList());
             Verificar((int)Lido("r") == 0, "desativar recurso");
+            var dois = Sistema.Registro("r", Chave, "r", "", "", Chave + "|s");
+            bool meio = dois.Ativo;
+            dois.Direto(false);
+            Verificar(meio && (int)Lido("s") == 0 && !Sistema.Registro("r", Chave, "r", "", "", Chave + "|s").Ativo, "recurso com dois valores só fica desativado com os dois");
         }
         finally { Registry.CurrentUser.DeleteSubKeyTree(Chave, false); }
 
         // Comandos de administrador: só confere a sintaxe, sem executar.
         var trocas = Sistema.Recursos().Concat(Sistema.PoliticasET()).Concat(Sistema.Risco()).Where(i => i.Ligar != null).ToList();
-        var comandos = trocas.SelectMany(i => new[] { i.Ligar, i.Desligar }).Concat(Sistema.Limpeza().Select(i => i.Comando))
-            .Concat(new[] { Sistema.ComandoListar(), Sistema.ComandoCriar("d'água"), Sistema.ComandoVoltar(1), Sistema.ComandoExcluir(new[] { 1, 2 }), Sistema.TempUsuario(), Sistema.TempWindows(), Sistema.LogsWindows(), Sistema.ComandoEdge(@"C:\d'água\setup.exe", @"C:\x") }).ToList();
+        var comandos = trocas.SelectMany(i => new[] { i.Ligar, i.Desligar }).Where(c => c != null).Concat(Sistema.Limpeza().Select(i => i.Comando))
+            .Concat(new[] { Sistema.ComandoListar(), Sistema.ComandoCriar("d'água"), Sistema.ComandoVoltar(1), Sistema.ComandoExcluir(new[] { 1, 2 }), Sistema.TempWindows(), Sistema.LogsWindows(), Sistema.ComandoEdge(@"C:\d'água\setup.exe", @"C:\x") }).ToList();
         string roteiro = Sistema.MontarAdmin(comandos);
-        Verificar(trocas.Count > 20 && Ps("[void][ScriptBlock]::Create([Console]::In.ReadToEnd())", roteiro) == 0, "sintaxe de " + comandos.Count + " comandos");
+        Verificar(trocas.Count > 33 && Ps("[void][ScriptBlock]::Create([Console]::In.ReadToEnd())", roteiro) == 0, "sintaxe de " + comandos.Count + " comandos");
         // Limite de uma linha de comando do Windows, com todos os itens marcados de uma vez.
         Verificar(Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(Sistema.MontarAdmin(Sistema.PoliticasET().Select(i => i.Desligar)))).Length < 32000, "tamanho do comando");
+        var ajustes = Sistema.Recursos();
+        foreach (var i in ajustes) Console.WriteLine("       " + i.Nome + ": " + i.Status + " | " + i.Detalhe + " | " + i.Extra);
+        Verificar(ajustes.Select(i => i.Nome).Distinct().Count() == ajustes.Count && ajustes.All(i => i.Detalhe != "" && i.Status != ""), ajustes.Count + " ajustes, todos com ganho");
         var politicas = Sistema.PoliticasET();
         Verificar(politicas.Count > 28 && politicas.Select(i => i.Nome).Distinct().Count() == politicas.Count && politicas.All(i => i.Detalhe != "" && i.Extra != "" && i.Desligar != ""), politicas.Count + " políticas com ganho e risco");
 
@@ -295,12 +824,17 @@ static class Teste
         Verificar(exame("NoAutoUpdate", "Core", true, null, true).StartsWith("Sem efeito|✖") && exame("NoAutoUpdate", "Professional", true, null, false).StartsWith("Desativado|✔") && exame("NoAutoUpdate", "Core", true, null, null).StartsWith("Gravado|⚠"), "Windows Update ignorou, obedeceu ou não respondeu");
         Verificar(exame("DisableSoftLanding", "Professional", true, null, null).StartsWith("Gravado|⚠ Só vale") && !exame("DisableSoftLanding", "Enterprise", true, null, null).Contains("⚠"), "política só de empresa");
         Verificar(exame("AllowTelemetry", "Core", true, null, null).StartsWith("Reduzido|") && exame("StartupBoostEnabled", "Core", true, null, null) == "Gravado|O Edge lê ao abrir", "telemetria e Edge");
+        var doEdge = politicas.Single(x => x.Nome.StartsWith("Edge: pré"));
+        foreach (bool gravado in new[] { false, true })
+        {
+            Sistema.Examinar(doEdge, "Professional", x => gravado ? (object)int.Parse(x[2]) : null, v => null, () => null, false);
+            Verificar(doEdge.Status == (gravado ? "Gravado" : "Ativo") && doEdge.Aviso == "⚠ O Edge não está instalado", "avisa que a política do Edge não vale sem o Edge" + (gravado ? " (gravada)" : ""));
+        }
         var metade = politicas.Single(x => x.Nome == "Coleta de dados");
         Sistema.Examinar(metade, "Core", x => x == metade.Valores[0] ? (object)0 : null, v => null, () => null);
         Verificar(metade.Ativo && metade.Aviso.StartsWith("⚠ Só 1 de"), "política gravada pela metade");
         // Dois itens que gravam o mesmo valor bagunçariam o status um do outro.
-        Func<Item, string[]> valores = i => System.Text.RegularExpressions.Regex.Matches(i.Desligar ?? "", "GravarPol ('[^']+' '[^']+')").Cast<System.Text.RegularExpressions.Match>().Select(m => m.Groups[1].Value).ToArray();
-        var gravados = Sistema.Recursos().Concat(politicas).SelectMany(valores).ToList();
+        var gravados = ajustes.Concat(politicas).SelectMany(i => System.Text.RegularExpressions.Regex.Matches(i.Desligar ?? "", "GravarPol ('[^']+' '[^']+')").Cast<System.Text.RegularExpressions.Match>().Select(m => m.Groups[1].Value)).ToList();
         Verificar(gravados.Count > 40 && gravados.Distinct(StringComparer.OrdinalIgnoreCase).Count() == gravados.Count, "nenhuma política repetida entre as abas");
         foreach (var n in new[] { "Hibernação", "Indexação da pesquisa", "Integridade de memória" })
             Console.WriteLine("       " + n + ": " + trocas.Single(i => i.Nome == n).Status);
@@ -333,6 +867,7 @@ static class Teste
         Verificar(Sistema.Compativel(19045, "Client") && Sistema.Compativel(17763, "Client") && Sistema.Compativel(22000, "Client")
             && !Sistema.Compativel(7601, "Client") && !Sistema.Compativel(9600, "Client") && !Sistema.Compativel(14393, "Client") && !Sistema.Compativel(26100, "Server") && !Sistema.Compativel(0, ""), "recusar Windows antigo e Server");
         var porVersao = Sistema.Politica("x", "", "", "sub|sempre|1", "sub|futura|1|" + (Sistema.Build + 1), "sub|atual|1|" + Sistema.Build);
+        Verificar(Sistema.TipoDisco(13, 4) == "eMMC" && Sistema.TipoDisco(11, 4) == "SSD SATA" && Sistema.TipoDisco(8, 4) == "SSD" && Sistema.TipoDisco(17, 4) == "SSD NVMe" && Sistema.TipoDisco(11, 3) == "HD", "tipo de disco");
         Verificar(porVersao.Desligar.Contains("sempre") && porVersao.Desligar.Contains("atual") && !porVersao.Desligar.Contains("futura") && !porVersao.Ligar.Contains("futura"), "pular política que não existe neste Windows");
         Console.WriteLine("       este PC: " + Sistema.EsteWindows + ", compatível: " + Sistema.EsteCompativel);
         Verificar(Sistema.VoltarPonto(Sistema.Pontos().Take(0).ToList()).StartsWith("Marque"), "voltar exige um ponto marcado");
@@ -380,9 +915,6 @@ static class Teste
         }
         finally { if (Directory.Exists(alvo + "\\atalho")) Directory.Delete(alvo + "\\atalho"); Directory.Delete(raiz, true); }
 
-        Verificar(Sistema.ComandoOrfao("\"C:\\nao existe\\a.exe\" /x") && Sistema.ComandoOrfao(@"C:\nao existe\a.exe /x")
-            && !Sistema.ComandoOrfao(@"%windir%\explorer.exe /x") && !Sistema.ComandoOrfao(@"\\servidor\a.exe") && !Sistema.ComandoOrfao("a.exe") && !Sistema.ComandoOrfao(null), "programa inexistente");
-
         // Vigia: reabre quando a janela é encerrada, para quando o modo jogo acaba e desiste se ela cair sem parar.
         Func<string, Process> falsa = n => Process.Start(new ProcessStartInfo("ping.exe", "-n " + n + " 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true });
         int reaberturas = 0, desistiu = 0;
@@ -401,20 +933,29 @@ static class Teste
         Verificar(desistiu == 2, "vigia devolve a tela se o .exe sumir");
 
         Verificar(new[] { @"C:\Users\a\AppData\Local\Temp\", @"C:\Temp", @"C:\Users\a\AppData\Local\Temp\2\", @"D:\tmp\" }.All(Sistema.PastaTemporaria)
-            && !new[] { @"C:\Users\a\", @"C:\Windows\", @"C:\", @"C:\Users\temporario\", "" }.Any(Sistema.PastaTemporaria) && Sistema.TempUsuario().Contains("Temp"), "nunca esvaziar pasta que não é temporária");
+            && !new[] { @"C:\Users\a\", @"C:\Windows\", @"C:\", @"C:\Users\temporario\", "" }.Any(Sistema.PastaTemporaria), "nunca esvaziar pasta que não é temporária");
         if (!Sistema.TurboLigado)
         {
             string marca = Path.Combine(Sistema.Pasta, "turbo.txt");
             Sistema.SalvarLinhas("turbo.txt", new string[0]);
-            bool atual = Sistema.TurboAtual;
+            bool atual = Sistema.TurboLigado;
             File.SetLastWriteTime(marca, DateTime.Now.AddYears(-1));
-            Verificar(atual && Sistema.TurboLigado && !Sistema.TurboAtual, "perceber que o PC reiniciou com o turbo ligado");
+            Verificar(atual && !Sistema.TurboLigado && Sistema.SobrouTurbo, "reiniciar o PC encerra o turbo");
+            // Inicialização Rápida: o PC foi desligado, mas o tempo ligado não zerou; os serviços parados pelo turbo precisam voltar.
+            string religar = System.ServiceProcess.ServiceController.GetServices().First(s => s.Status == System.ServiceProcess.ServiceControllerStatus.Stopped && s.StartType == System.ServiceProcess.ServiceStartMode.Manual).ServiceName;
+            Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado", religar });
+            File.SetLastWriteTime(marca, Sistema.EntrouEm.AddSeconds(-1));
+            Console.WriteLine("       entrou no Windows em " + Sistema.EntrouEm + ", ligado há " + Sistema.Duracao(Sistema.LigadoHa));
+            Verificar(Sistema.EntrouEm > DateTime.Now.AddMonths(-3) && Sistema.EntrouEm < DateTime.Now && !Sistema.TurboLigado && Sistema.SobrouTurbo && !Sistema.Economizando, "desligar o PC encerra o turbo, mesmo com a Inicialização Rápida");
+            Verificar(Sistema.LigadoHa <= Sistema.SemReiniciar && Sistema.LigadoHa >= DateTime.Now - Sistema.EntrouEm, "ligado há conta desde que o PC ligou (Windows sem reiniciar há " + Sistema.Duracao(Sistema.SemReiniciar) + ")");
+            if (Sistema.EntrouEm.AddSeconds(-1) > DateTime.Now - Sistema.SemReiniciar) Verificar(Sistema.ParadosPeloTurbo().SequenceEqual(new[] { religar }), "serviço que ficou parado depois da Inicialização Rápida é lembrado");
+            Verificar(Sistema.ArrumarSobra(false) == "" && !Sistema.SobrouTurbo, "sem religar, não pergunta de novo");
             // Serviço que já fica parado normalmente: depois de reiniciar, desligar o turbo não pode pedir administrador para ligá-lo.
             string parado = System.ServiceProcess.ServiceController.GetServices().First(s => s.Status == System.ServiceProcess.ServiceControllerStatus.Stopped && s.StartType == System.ServiceProcess.ServiceStartMode.Manual).ServiceName;
             Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado", parado });
             File.SetLastWriteTime(marca, DateTime.Now.AddYears(-1));
             var desligar = System.Threading.Tasks.Task.Run((Func<string>)Sistema.DesligarTurbo);
-            Verificar(desligar.Wait(10000) && !Sistema.TurboLigado, "desligar o turbo depois de reiniciar não religa serviço à toa");
+            Verificar(desligar.Wait(10000) && !Sistema.SobrouTurbo, "desligar o turbo depois de reiniciar não religa serviço à toa");
             File.Delete(marca);
         }
 
@@ -439,6 +980,8 @@ static class Teste
             Verificar(ecoCerto && !economico(baixo), "os outros ficam no modo econômico, e só durante o jogo");
             alto.Kill(); baixo.Kill();
         }
+
+        Verificar(Sistema.NaoEJogo("steam", @"C:\Jogos\CS2.lnk") && Sistema.NaoEJogo("chrome", @"C:\Jogos\CS2.lnk") && !Sistema.NaoEJogo("cs2", @"C:\Jogos\CS2.lnk") && !Sistema.NaoEJogo("chrome", @"C:\Apps\chrome.exe"), "launcher e navegador não ganham prioridade de jogo");
 
         // Exceção: o auxiliar aberto pelo aplicativo mantido fica; outro com o mesmo nome fecha.
         string sufixo = Process.GetCurrentProcess().Id.ToString(), pai = "otimizador-pai-" + sufixo, aux = "otimizador-aux-" + sufixo, tmp = Path.GetTempPath();
@@ -516,7 +1059,23 @@ static class Teste
             bool ativa = Sistema.GuardaAtiva;
             var saida = System.Threading.Tasks.Task.Run((Func<string>)Sistema.DesligarTurbo);
             Verificar(ativa && saida.Wait(15000) && guarda.Wait(5000) && !Sistema.GuardaAtiva && !Sistema.TurboLigado, "encerrar o turbo usa a guarda, sem pedir administrador");
+            // Windows avisando que vai encerrar a sessão: a guarda religa e sai antes, com o turbo ainda marcado.
+            Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado", "WinDefend" });
+            guarda = System.Threading.Tasks.Task.Run(() => Sistema.GuardarServicos(Sistema.Pasta));
+            Thread.Sleep(1500);
+            int avisadas = 0;
+            for (IntPtr h = IntPtr.Zero; (h = FindWindowExW(IntPtr.Zero, h, null, null)) != IntPtr.Zero;)
+            {
+                int dono;
+                var classe = new System.Text.StringBuilder(200);
+                GetWindowThreadProcessId(h, out dono);
+                GetClassNameW(h, classe, 200);
+                if (dono == Process.GetCurrentProcess().Id && classe.ToString().Contains("BroadcastEventWindow")) { avisadas++; SendMessageW(h, 0x11, IntPtr.Zero, IntPtr.Zero); }
+            }
+            Verificar(avisadas > 0 && guarda.Wait(3000) && Sistema.TurboLigado, "guarda religa os serviços ao sair do Windows");
+            File.Delete(Path.Combine(Sistema.Pasta, "turbo.txt"));
         }
+        TestarResultado();
         string lista = "teste-" + sufixo + ".txt";
         Sistema.SalvarLinhas(lista, new[] { @"C:\Jogos\Ação\jogo.exe", "b" });
         Verificar(Sistema.LerLinhas(lista).SequenceEqual(new[] { @"C:\Jogos\Ação\jogo.exe", "b" }) && Sistema.LerLinhas("nao-existe").Length == 0, "salvar e ler listas");
@@ -555,6 +1114,25 @@ static class Teste
 
     }
 
+    // O Windows só muda o zoom de verdade saindo da conta: aqui o Windows Forms acredita que ele é outro, e as letras crescem na mesma medida.
+    static void FingirZoom(int zoom)
+    {
+        foreach (var t in new[] { typeof(Form).Assembly.GetType("System.Windows.Forms.DpiHelper"), typeof(Font).Assembly.GetType("System.Windows.Forms.DpiHelper") })
+        {
+            const System.Reflection.BindingFlags fixo = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+            t.GetField("isInitialized", fixo).SetValue(null, true);
+            t.GetField("deviceDpi", fixo).SetValue(null, 96.0 * zoom / 100);
+        }
+    }
+    static void AumentarLetras(Control raiz, float vezes)
+    {
+        var proprias = new List<KeyValuePair<Control, Font>>();
+        Action<Control> andar = null;
+        andar = c => { if (c.Parent == null || !c.Font.Equals(c.Parent.Font)) proprias.Add(new KeyValuePair<Control, Font>(c, c.Font)); foreach (Control f in c.Controls) andar(f); };
+        andar(raiz);
+        foreach (var x in proprias) x.Key.Font = new Font(x.Value.FontFamily, x.Value.Size * vezes, x.Value.Style);
+    }
+
     // Com uma pasta como argumento, testa só as telas e salva uma imagem de cada uma. Pode rodar ao mesmo tempo que o resto.
     static void TestarTelas(string[] args)
     {
@@ -563,34 +1141,52 @@ static class Teste
         // Como no programa aberto: sem isto, cada tela seria preenchida de fora da janela, bem mais devagar.
         System.Windows.Forms.WindowsFormsSynchronizationContext.AutoInstall = false;
         SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+        if (args.Length > 1) FingirZoom(int.Parse(args[1]));
         var j = new Janela { LerPontosAoAbrir = false };
-        // Menu do botão: vazio, cheio, com "&" no nome e com arquivo que sumiu.
+        if (args.Length > 1) AumentarLetras(j, int.Parse(args[1]) / 100f);
+        // Duas partes do programa no mesmo arquivo ao mesmo tempo: nenhuma pode falhar nem perder a lista.
+        int erradas = 0;
+        System.Threading.Tasks.Parallel.For(0, 200, i => { try { if (i % 4 == 0) Sistema.SalvarLinhas("junto.txt", new[] { "a", "b" }); else { int n = Sistema.LerLinhas("junto.txt").Length; if (n != 0 && n != 2) Interlocked.Increment(ref erradas); } } catch (IOException) { Interlocked.Add(ref erradas, 1000); } });
+        Console.WriteLine("       leituras no meio de uma gravação: " + erradas);
+        Verificar(erradas < 1000, "ler e gravar ao mesmo tempo não dá erro");
+        // Cartões dos apps e jogos: vazio, cheio, com "&" no nome e com arquivo que sumiu.
         Sistema.SalvarLinhas("jogos.txt", new string[0]);
-        var jogosCaixa = (ComboBox)Achar(j, "Jogo ou app");
+        var quadroJogos = Achar(j, "Apps e jogos");
+        Func<List<RadioButton>> cartoes = () => quadroJogos.Controls.OfType<RadioButton>().ToList();
         var resCaixa = (ComboBox)Achar(j, "Resolução no jogo");
         j.MostrarJogos();
-        Verificar(jogosCaixa.Items.Count == 1 && jogosCaixa.SelectedIndex == -1 && !resCaixa.Enabled, "sem jogos, a lista só tem Adicionar");
+        Verificar(cartoes().Count == 0 && quadroJogos.Controls.Count == 1 && quadroJogos.Controls[0].Text == "Adicionar app ou jogo..." && !resCaixa.Enabled, "sem jogos, só aparece Adicionar");
         string real = Path.Combine(Sistema.Pasta, "Ratchet & Clank.exe");
         File.WriteAllText(real, "");
         Sistema.SalvarLinhas("jogos.txt", new[] { real }.Concat(Enumerable.Range(1, 6).Select(i => @"C:\nao existe\j" + i + ".lnk")));
         j.MostrarJogos();
-        Verificar(jogosCaixa.Items.Count == 6 && jogosCaixa.Text == "Ratchet & Clank" && jogosCaixa.Items[1].ToString() == "j1 (não encontrado)" && resCaixa.SelectedIndex == 0, "lista com cinco jogos e adicionar");
+        Verificar(cartoes().Count == 5 && quadroJogos.Controls.Count == 6 && quadroJogos.Controls[5] is Button && cartoes()[0].Checked && cartoes()[0].Text == "Ratchet & Clank" && cartoes()[1].Text == "j1 (não encontrado)" && resCaixa.SelectedIndex == 0, "cinco cartões e adicionar no fim");
+        string comIcone = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+        Func<string, string> desenho = a => { using (var b = new Bitmap(Sistema.Icone(a))) return b.Width + ":" + string.Join(",", Enumerable.Range(0, b.Width * b.Height).Where(i => i % 7 == 0).Select(i => b.GetPixel(i % b.Width, i / b.Width).ToArgb())); };
+        Verificar(desenho(comIcone) != desenho(@"C:\nao existe\x.exe") && desenho(@"C:\nao existe\x.exe") == desenho(@"C:\nao existe\y.lnk") && cartoes().All(c => c.Image != null), "cada cartão mostra o ícone do programa");
         var cheiaCaixa = resCaixa.Parent.Controls.OfType<CheckBox>().Single();
         resCaixa.SelectedIndex = resCaixa.Items.Count - 1;
         string menor = resCaixa.Text;
-        jogosCaixa.SelectedIndex = 1;
+        cartoes()[1].Checked = true;
         bool outroLimpo = resCaixa.SelectedIndex == 0 && !cheiaCaixa.Checked;
-        jogosCaixa.SelectedIndex = 0;
+        cartoes()[0].Checked = true;
         Verificar(outroLimpo && resCaixa.Text == menor && cheiaCaixa.Checked && Sistema.TelaDoJogo(real) == menor + "|cheia", "cada jogo lembra a própria resolução e tela cheia");
-        jogosCaixa.SelectedIndex = 1;
+        cartoes()[1].Checked = true;
         resCaixa.Parent.Controls.OfType<Button>().Single().PerformClick();
         if (Sistema.Jogos().Count == 5) Sistema.EsquecerJogo(@"C:\nao existe\j1.lnk"); // PerformClick não age com a janela escondida
         j.MostrarJogos();
-        Verificar(jogosCaixa.Items.Count == 5 && jogosCaixa.Items[1].ToString().StartsWith("j2") && resCaixa.Text == menor, "tirar da lista não perde a escolha dos outros");
+        Verificar(cartoes().Count == 4 && cartoes()[1].Text.StartsWith("j2") && resCaixa.Text == menor, "tirar da lista não perde a escolha dos outros");
         // Tela cheia em uma janela comum, e a volta. Só pergunta ao Windows se aceita as resoluções: trocar de verdade piscaria a tela.
         var resolucoes = Sistema.Resolucoes();
         Console.WriteLine("       resoluções: " + string.Join("; ", resolucoes));
-        Verificar(resolucoes.Count > 0 && resolucoes.All(x => Sistema.MudarResolucao(x, true) == null) && Sistema.MudarResolucao("123 x 45, 6 Hz", true) != null, "o Windows aceita todas as resoluções da lista");
+        Verificar(resolucoes.Count > 0 && resolucoes.All(x => Sistema.MudarResolucao(x, true) == null) && Sistema.MudarResolucao("123 x 45", true) != null, "o Windows aceita todas as resoluções da lista");
+        // Monitor de 100 Hz com o Windows em 60: trocar a resolução não pode subir os Hz.
+        Func<int, int, int, int, byte[]> modoFalso = (l, a, hz, op) => { var m = new byte[220]; BitConverter.GetBytes(32).CopyTo(m, 168); BitConverter.GetBytes(l).CopyTo(m, 172); BitConverter.GetBytes(a).CopyTo(m, 176); BitConverter.GetBytes(op).CopyTo(m, 180); BitConverter.GetBytes(hz).CopyTo(m, 184); return m; };
+        var modosFalsos = new[] { modoFalso(1280, 720, 100, 0), modoFalso(1280, 720, 60, 0), modoFalso(1280, 720, 59, 0), modoFalso(1600, 900, 100, 0), modoFalso(1600, 900, 60, 0), modoFalso(1920, 1080, 60, 2), modoFalso(1920, 1080, 75, 0) };
+        Func<string, int, int> hzDe = (t, hz) => BitConverter.ToInt32(Sistema.ComHz(modosFalsos, t, hz), 184);
+        Verificar(hzDe("1280 x 720", 60) == 60 && hzDe("1280 x 720", 59) == 59 && hzDe("1600 x 900", 59) == 60 && hzDe("1280 x 720", 100) == 100 && hzDe("1920 x 1080", 60) == 75 && Sistema.ComHz(modosFalsos, "800 x 600", 60) == null, "trocar a resolução mantém os Hz do Windows");
+        Sistema.SalvarLinhas("jogos.txt", new[] { real + "|1280 x 720, 100 Hz|cheia" });
+        Verificar(Sistema.TelaDoJogo(real) == "1280 x 720|cheia" && !resolucoes.Any(x => x.Contains("Hz")), "escolha antiga com Hz continua valendo, sem os Hz");
         using (var falso1 = new Form { StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(100, 100, 800, 600) })
         {
             falso1.Show();
@@ -610,7 +1206,9 @@ static class Teste
         j.Invalidated += (s, e) => redesenhos++;
         Func<bool> piscou = () => { Application.DoEvents(); redesenhos = 0; for (int i = 0; i < 3; i++) { j.MostrarModoJogo(); Application.DoEvents(); } return redesenhos > 0; };
         var controles = abas.TabPages[1].Controls.OfType<FlowLayoutPanel>().Single(x => x.Dock == DockStyle.Top);
-        var caixa = controles.Controls.OfType<CheckBox>().Single(x => x.Text == "Modo jogo");
+        var modos = controles.Controls.OfType<FlowLayoutPanel>().SelectMany(x => x.Controls.OfType<RadioButton>()).ToList();
+        var caixa = modos.Single(x => x.Text == "Modo jogo");
+        var soTurbo = modos.Single(x => x.Text == "Modo turbo");
         Action<string> foto = f => { using (var b = new Bitmap(j.Width, j.Height)) { j.Update(); using (var g = Graphics.FromImage(b)) { var h = g.GetHdc(); PrintWindow(j.Handle, h, 2); g.ReleaseHdc(h); } b.Save(Path.Combine(args[0], f)); } };
         // Sair do jogo desliga o turbo. Sem serviço nem plano salvo, nada muda no Windows; a área de trabalho já está aberta.
         if (Sistema.AreaDeTrabalhoAberta)
@@ -627,24 +1225,57 @@ static class Teste
             Verificar(Sistema.TurboLigado && !fim1.ToLower().Contains("turbo"), "sem modo jogo, o turbo comum fica como está");
             File.Delete(Path.Combine(Sistema.Pasta, "turbo.txt"));
         }
+        // Do mouse para a borda mais perto, sem passar da tela.
+        var telaTeste = new Rectangle(-1000, 0, 1000, 600);
+        Func<int, int, string> borda = (x, y) => { var b = BotaoDesligar.NaBorda(new Point(x, y), telaTeste, 40); return b.X.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + " " + b.Y.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture); };
+        Verificar(borda(-990, 300) == "0 0.5" && borda(-5, 300) == "1 0.5" && borda(-500, 10) == "0.5 0" && borda(-500, 590) == "0.5 1" && borda(500, 900) == "1 1" && borda(-3000, -50) == "0 0", "botão na tela gruda na borda mais perto");
+        var area0 = Screen.PrimaryScreen.WorkingArea;
         // Janela reaberta no modo jogo, sem parar o Windows Explorer e sem processar o relógio que abre o vigia.
         if (!Sistema.ModoJogo)
         {
             Sistema.SalvarLinhas("modojogo.txt", new[] { "teste" });
             try
             {
+                var inteira = j.Size;
                 j.MostrarModoJogo();
                 j.Show();
                 var tela = j.Controls.OfType<TableLayoutPanel>().Single();
-                var botao = tela.Controls[0];
-                Verificar(tela.Visible && tela.Controls.Count == 1 && !abas.Visible && Math.Abs(botao.Left + botao.Width / 2 - tela.Width / 2) <= 2 && Math.Abs(botao.Top + botao.Height / 2 - tela.Height / 2) <= 2, "modo jogo mostra só o botão, centralizado");
+                var botao = tela.Controls.OfType<Button>().Single();
+                Verificar(tela.Visible && !abas.Visible && j.Width * 2 < inteira.Width && j.Height * 2 < inteira.Height && tela.ClientRectangle.Contains(botao.Bounds) && Math.Abs(botao.Left + botao.Width / 2 - tela.Width / 2) <= 2 && tela.Controls.OfType<Label>().Any(x => x.Text == "teste") && tela.Controls.OfType<Label>().Any(x => x.Text.StartsWith("● Abrindo")) && tela.Controls.OfType<Label>().Any(x => x.Text.Contains("Aguarde")), "modo jogo encolhe a janela e mostra o jogo e o botão");
+                // Botão na borda da tela: aparece por cima sem tirar o foco, muda de lugar, clica e pode ser desativado.
+                var borda1 = j.Flutuante;
+                var aoClicar = borda1.AoClicar;
+                int cliques = 0;
+                borda1.AoClicar = () => cliques++;
+                Action<int> clicar = m => { SendMessageW(borda1.Handle, m, (IntPtr)(m == 0x201 ? 1 : 0), (IntPtr)(borda1.Height / 2 << 16 | borda1.Width / 2)); Application.DoEvents(); };
+                borda1.Mostrar(true);
+                clicar(0x201);
+                clicar(0x202);
+                Verificar(borda1.Visible && (GetWindowLongW(borda1.Handle, -20) & 8) != 0 && cliques == 1 && GetForegroundWindow() != borda1.Handle, "botão na tela fica por cima, clica e não tira o foco");
+                var canto = Screen.PrimaryScreen.WorkingArea;
+                borda1.Arrastar(new Point(canto.Left + 30, canto.Top + canto.Height / 2));
+                borda1.Salvar();
+                using (var outro = new BotaoDesligar())
+                {
+                    outro.Mostrar(true);
+                    Verificar(borda1.Left == canto.Left && outro.Location == borda1.Location && outro.Ligado, "botão na tela lembra o lugar");
+                    outro.Mostrar(false);
+                }
+                var comBotao = controles.Controls.OfType<CheckBox>().Single(x => x.Text == "Botão de encerrar na tela");
+                comBotao.Checked = false;
+                bool sumiu = !borda1.Visible;
+                using (var outro = new BotaoDesligar()) sumiu &= !outro.Ligado;
+                comBotao.Checked = true;
+                Verificar(sumiu && borda1.Visible, "desativar o botão na tela vale na hora e fica salvo");
+                borda1.AoClicar = aoClicar;
                 Verificar(paginas.All(livre), "nenhuma aba é lida durante o jogo");
                 Verificar(!piscou(), "modo jogo não pisca");
                 foto("tela-jogo.png");
             }
             finally { Sistema.EncerrarModoJogo(); }
             j.MostrarModoJogo();
-            Verificar(abas.Visible && caixa.Enabled, "janela normal volta depois do modo jogo");
+            Verificar(abas.Visible && caixa.Enabled && j.Width > area0.Width / 2, "janela normal volta depois do modo jogo");
+            j.Flutuante.Mostrar(false);
         }
         else j.Show();
         Verificar(!livre(paginas[0]) && paginas.Skip(1).All(livre), "só a aba visível é lida ao abrir");
@@ -660,6 +1291,56 @@ static class Teste
             Verificar(cobriu, "tela de carregando na aba " + p.Text);
             if (pag.Espera.Visible) { Thread.Sleep(60); Application.DoEvents(); }
             if (pag.Espera.Visible) foto("carregando" + paginas.IndexOf(p) + ".png");
+        }
+        // Mudar a largura da janela não pode cortar o quadro do turbo nem deixar uma barra horizontal à toa.
+        abas.SelectedIndex = 1;
+        int larguraAntes = j.Width, cortes = 0;
+        foreach (bool jogando in new[] { false, true })
+        {
+            (jogando ? caixa : soTurbo).Checked = true;
+            for (int i = 0; i < 25; i++)
+            {
+                j.Width = larguraAntes - i * larguraAntes / 151;
+                Application.DoEvents();
+                if (controles.Height != controles.GetPreferredSize(new Size(controles.Width, 0)).Height || ((ListaSuave)((Pagina)paginas[1].Tag).Lista).BarraSobrando) cortes++;
+            }
+        }
+        j.Width = larguraAntes;
+        soTurbo.Checked = true;
+        Verificar(cortes == 0, "quadro do turbo inteiro em qualquer largura da janela");
+        {
+            // Só com o turbo marcado: no modo jogo, o relógio da janela abriria o vigia.
+            var flutua = j.Flutuante;
+            Action<int> mouse = n => SendMessageW(flutua.Handle, n, (IntPtr)(n == 0x201 ? 1 : 0), (IntPtr)(flutua.Height / 2 << 16 | flutua.Width / 2));
+            Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado" });
+            flutua.Mostrar(true);
+            // Escondido na borda; com o mouse em cima, aparece inteiro e depois se esconde de novo.
+            int fino = flutua.Width, alto = flutua.Height;
+            mouse(0x200);
+            bool abriu = flutua.Width == alto && flutua.Left == area0.Left;
+            for (int i = 0; i < 40 && flutua.Width != fino; i++) { Application.DoEvents(); Thread.Sleep(25); }
+            Verificar(fino * 2 < alto && abriu && flutua.Width == fino, "botão na tela se esconde na borda e aparece com o mouse");
+            // Clique sem querer: pergunta antes, e "Não" deixa tudo como está.
+            string pergunta = null;
+            using (var espia = new System.Windows.Forms.Timer { Interval = 100, Enabled = true })
+            {
+                espia.Tick += (s, e) =>
+                {
+                    IntPtr aviso = IntPtr.Zero;
+                    int dono = 0;
+                    do { aviso = FindWindowExW(IntPtr.Zero, aviso, "#32770", j.Text); if (aviso != IntPtr.Zero) GetWindowThreadProcessId(aviso, out dono); } while (aviso != IntPtr.Zero && dono != Process.GetCurrentProcess().Id);
+                    var t = new System.Text.StringBuilder(500);
+                    if (aviso == IntPtr.Zero || GetWindowTextW(GetDlgItem(aviso, 0xFFFF), t, t.Capacity) == 0) return;
+                    pergunta = t.ToString();
+                    PostMessageW(aviso, 0x111, (IntPtr)7, IntPtr.Zero);
+                };
+                mouse(0x201);
+                mouse(0x202);
+            }
+            Verificar(pergunta != null && pergunta.StartsWith("Encerrar o modo turbo?") && Sistema.TurboLigado, "encerrar pergunta antes, e Não mantém o modo ligado");
+            File.Delete(Path.Combine(Sistema.Pasta, "turbo.txt"));
+            Sistema.RestaurarPrioridades();
+            flutua.Mostrar(false);
         }
         abas.SelectedIndex = 0;
         var fim = DateTime.Now.AddSeconds(40);
@@ -702,7 +1383,7 @@ static class Teste
                         b.Save(Path.Combine(args[0], "aviso-" + Path.GetExtension(arquivo).Substring(1) + (ligado ? "" : "-sem-turbo") + ".png"));
                     }
                     // O caminho que o aviso ensina precisa existir.
-                    if (ligado) { caixa.Checked = false; achouBotao = controles.Controls.OfType<Button>().Any(x => x.Text.StartsWith("Encerrar Modo Turbo") && x.Enabled); foto("aviso-janela.png"); caixa.Checked = true; }
+                    if (ligado) { soTurbo.Checked = true; achouBotao = controles.Controls.OfType<Button>().Any(x => x.Text.StartsWith("Encerrar Modo Turbo") && x.Enabled); foto("aviso-janela.png"); caixa.Checked = true; }
                     PostMessageW(aviso, 0x10, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
                 };
                 if (ligado) Sistema.SalvarLinhas("turbo.txt", new[] { "", "Desativado" });
@@ -719,13 +1400,20 @@ static class Teste
             string lido = falhar(quebrado, true);
             Verificar(lido.StartsWith("O modo jogo não ligou: ") && lido.Contains("O Modo Turbo continua ligado") && lido.Contains("atalho do jogo está quebrado") == (quebrado == semAlvo) && !Sistema.ModoJogo && Sistema.AreaDeTrabalhoAberta, "aviso quando o jogo não abre (" + Path.GetExtension(quebrado) + ")");
         }
-        // Jogo já aberto: avisa antes de tudo, e cancelar não muda nada.
+        // Jogo já aberto: vai direto para a confirmação, que diz que ele continua; responder "Não" não muda nada.
         string aberto = "otimizador-aberto-" + Process.GetCurrentProcess().Id, exeAberto = Path.Combine(Path.GetTempPath(), aberto + ".exe");
         File.Copy(Application.ExecutablePath, exeAberto, true);
         var jaAberto = Process.Start(new ProcessStartInfo(exeAberto, "--jogo-falso") { UseShellExecute = false });
         try
         {
             for (int i = 0; i < 100 && jaAberto.MainWindowHandle == IntPtr.Zero; i++) { Thread.Sleep(100); jaAberto.Refresh(); }
+            Sistema.SalvarLinhas("modojogo.txt", new[] { @"C:\nao existe\jogo.exe" });
+            Sistema.RestaurarPrioridades(); // com o turbo marcado, o relógio da janela pode ter priorizado um programa em tela cheia
+            bool cedo = Sistema.JogoApareceu();
+            Sistema.SalvarLinhas("modojogo.txt", new[] { exeAberto });
+            bool achou = Sistema.JogoApareceu();
+            Verificar(!cedo && achou, "aviso de abrindo sai quando a janela do jogo aparece");
+            File.Delete(Path.Combine(Sistema.Pasta, "modojogo.txt"));
             var avisos = new List<string>();
             int esperas = 0;
             using (var espia = new System.Windows.Forms.Timer { Interval = 200, Enabled = true })
@@ -746,17 +1434,16 @@ static class Teste
                         using (var g = Graphics.FromImage(b)) { var h = g.GetHdc(); PrintWindow(aviso, h, 2); g.ReleaseHdc(h); }
                         b.Save(Path.Combine(args[0], "aviso-aberto.png"));
                     }
-                    PostMessageW(aviso, 0x111, (IntPtr)7, IntPtr.Zero); // "Não", se for a pergunta errada
-                    PostMessageW(aviso, 0x111, (IntPtr)2, IntPtr.Zero); // Cancelar
+                    PostMessageW(aviso, 0x111, (IntPtr)7, IntPtr.Zero);
                 };
                 var t3 = j.Jogar(exeAberto);
                 var limite = DateTime.Now.AddSeconds(20);
                 while (!t3.IsCompleted && DateTime.Now < limite) { Application.DoEvents(); Thread.Sleep(20); }
-                Verificar(t3.IsCompleted && t3.Result == null && avisos.Count > 0 && avisos[0].StartsWith("JÁ ESTÁ ABERTO: " + aberto) && !Sistema.ModoJogo && !Sistema.TurboLigado && !jaAberto.HasExited, "avisa que o jogo já está aberto, e cancelar não muda nada");
+                Verificar(t3.IsCompleted && t3.Result == null && avisos.Count == 1 && avisos[0].StartsWith("SALVE TUDO ANTES") && avisos[0].Contains("(já está aberto e continua)") && avisos[0].Contains("Continuam abertos: " + aberto) && !Sistema.ModoJogo && !Sistema.TurboLigado && !jaAberto.HasExited, "com o jogo aberto, só pede a confirmação, e ele continua");
             }
         }
         finally { jaAberto.Kill(); jaAberto.WaitForExit(); for (int i = 0; i < 20 && File.Exists(exeAberto); i++) try { File.Delete(exeAberto); } catch (UnauthorizedAccessException) { Thread.Sleep(100); } }
-        caixa.Checked = false;
+        soTurbo.Checked = true;
         Verificar(achouBotao, "botão que o aviso manda clicar existe");
         string semTurbo = falhar(semJogo, false);
         Verificar(semTurbo != "" && !semTurbo.ToLower().Contains("turbo"), "sem turbo ligado, o aviso não fala dele");
@@ -848,7 +1535,7 @@ static class Teste
         bombear();
         var painel = monitor.Painel;
         Console.WriteLine("       painel: visível " + painel.Visible + ", " + painel.Linhas.Count + " linhas, foco igual " + (GetForegroundWindow() == frente) + ", em " + painel.Bounds + ", nomes " + string.Join("; ", painel.Linhas.Where(x => x.Peca != null).Select(x => x.Rotulo)));
-        Verificar(painel.Visible && painel.Linhas.Count == 8 && GetForegroundWindow() == frente && Screen.PrimaryScreen.Bounds.Contains(painel.Bounds), "painel aparece na tela sem tirar o foco");
+        Verificar(painel.Visible && painel.Linhas.Count == 8 && GetForegroundWindow() == frente && Screen.FromHandle(frente).Bounds.Contains(painel.Bounds), "painel aparece na tela sem tirar o foco");
         Verificar((GetWindowLongW(painel.Handle, -20) & 0x080800A8) == 0x080800A8, "painel deixa os cliques passarem e fica por cima");
         foto("monitor.png");
         painel.Quadros = quadros;
@@ -880,7 +1567,7 @@ static class Teste
         Verificar(abertosPag.Marcados.Count == 1 && abertosPag.Marcados[0].Nome == linha.Text, "escolha salva volta marcada");
         abertosPag.Lista.CheckedItems[0].Checked = false;
         Verificar(Sistema.LerLinhas("fechar.txt").Length == 0, "desmarcar apaga da escolha salva");
-        abas.SelectedIndex = 3;
+        abas.SelectedTab = paginas.Single(p => p.Text == "Ajustes do Windows"); // valores que não mudam sozinhos
         bombear();
         var inicio = (Pagina)abas.SelectedTab.Tag;
         Func<bool> atualizou = () => { while (inicio.Renovando) bombear(); var antiga = inicio.LidaEm = DateTime.Now.AddMinutes(-1); for (var w = Stopwatch.StartNew(); w.ElapsedMilliseconds < 2600 && inicio.LidaEm == antiga;) bombear(); return inicio.LidaEm != antiga; };
@@ -912,7 +1599,7 @@ static class Teste
         Func<string> menuBandeja = () => { j.MontarMenuBandeja(); return string.Join("|", j.Bandeja.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Select(i => i.Text)); };
         string menuNormal = menuBandeja();
         var menuJogo = j.Bandeja.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Single(i => i.Text == "Modo jogo").DropDownItems;
-        Verificar(menuNormal == "Abrir o Otimizador|Ligar modo turbo|Modo jogo|Limpar caches e temporários|Sair" && menuJogo[menuJogo.Count - 1].Text == "Adicionar jogo..." && j.Bandeja.Visible && j.Bandeja.Icon != null, "menu perto do relógio");
+        Verificar(menuNormal == "Abrir o Otimizador|Ligar modo turbo|Modo jogo|Limpar caches e temporários|Sair" && menuJogo[menuJogo.Count - 1].Text == "Adicionar app ou jogo..." && j.Bandeja.Visible && j.Bandeja.Icon != null, "menu perto do relógio");
         j.Bandeja.ContextMenuStrip.Show(j, 300, 100);
         bombear();
         ((ToolStripMenuItem)j.Bandeja.ContextMenuStrip.Items[3]).ShowDropDown();
@@ -935,7 +1622,7 @@ static class Teste
             Verificar(escondeu && j.Visible, "o X esconde a janela e abrir de novo a traz de volta");
         }
         var limpos = Sistema.Limpeza().Select(i => i.Nome).Where(Sistema.CacheOuTemporario).ToList();
-        Verificar(limpos.Contains("Temporários do Windows") && limpos.Contains("Cache de miniaturas") && !limpos.Any(n => n.Contains("DirectX") || n.StartsWith("Logs") || n.StartsWith("Downloads")), "limpeza rápida só pega caches e temporários");
+        Verificar(limpos.Contains("Temporários do Windows") && !limpos.Any(n => n.Contains("DirectX") || n.Contains("miniaturas") || n.StartsWith("Logs") || n.StartsWith("Downloads")), "limpeza rápida só pega caches e temporários");
         // Limpeza em andamento, com uma tarefa falsa: a tela de espera cobre só a aba dela.
         var pagLimpeza = paginas.Single(p => p.Text == "Limpeza");
         var limpeza = (Pagina)pagLimpeza.Tag;
@@ -973,7 +1660,7 @@ static class Teste
         caixa.Checked = true;
         bombear();
         foto("jogo-opcoes.png");
-        caixa.Checked = false;
+        soTurbo.Checked = true;
         for (int i = 0; i < abas.TabCount; i++)
         {
             abas.SelectedIndex = i;

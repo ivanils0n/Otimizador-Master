@@ -1,5 +1,5 @@
 // Compilar (PowerShell, nesta pasta):
-// & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /optimize+ /codepage:65001 /target:winexe /win32icon:Otimizador.ico /r:System.IO.Compression.dll /out:Otimizador.exe Otimizador.cs Extras.cs Turbo.cs Jogo.cs Prioridade.cs Geral.cs Monitor.cs Temperatura.cs Vigia.cs Tela.cs
+// & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /optimize+ /codepage:65001 /target:winexe /win32icon:Otimizador.ico /r:System.IO.Compression.dll /out:Otimizador.exe Otimizador.cs Extras.cs Turbo.cs Jogo.cs Prioridade.cs Geral.cs Monitor.cs Temperatura.cs Vigia.cs Tela.cs Resultado.cs
 // O programa roda como usuário comum; só o que muda o Windows inteiro pede administrador,
 // porque elevar tudo com outra conta alteraria o perfil errado.
 using System;
@@ -19,17 +19,17 @@ using Microsoft.Win32;
 
 class Item
 {
-    public string Nome, Status = "", Detalhe = "", Extra = "", Chave, Valor;
+    public string Nome, Status = "", Detalhe = "", Extra = "", Chave;
     public string Exe, Uso;           // programa que o item abre e quanto ele pesa agora
     public string Ligar, Desligar;    // comandos de administrador
     public Action<bool> Direto;       // liga ou desliga sem administrador
     public Func<string> Acao;         // ação única; devolve a mensagem para o usuário
     public string Comando, Programa;  // limpeza; Programa precisa estar fechado
     public bool Admin, Reiniciar;
-    public List<string[]> Valores;    // política: chave, valor e dado no registro
     public Action Copiar, Apagar;     // guarda uma cópia; remove sem administrador
     public string Remover, Trava, SemDesligar; // comando que remove; por que não mexer; por que só dá para remover
-    public string Aviso, Exame;       // política: o que esperar neste Windows e o resultado da conferência
+    public List<string[]> Valores;    // política: chave, valor e dado no registro
+    public string Aviso, Exame;       // situação e explicação da linha
     public bool Ativo { get { return Status == "Ativo"; } }
 }
 
@@ -110,13 +110,16 @@ static partial class Sistema
     public static List<Item> Abertos()
     {
         var antes = Processos(null).Where(DoUsuario).Select(p => new { P = p, Cpu = Cpu(p) }).ToList();
+        // Só a memória de cada um, como no Gerenciador de Tarefas: a compartilhada seria contada várias vezes em programas de muitos processos.
+        var memoria = LerAbertos().ToDictionary(a => a.Id, a => a.Memoria);
+        Func<Process, long> ram = p => { long m; return memoria.TryGetValue(p.Id, out m) ? m : p.WorkingSet64; };
         var relogio = Stopwatch.StartNew();
         Thread.Sleep(1000);
         double maximo = relogio.Elapsed.TotalMilliseconds * Environment.ProcessorCount;
         var itens = antes
             .Select(x => new { x.P, Uso = Math.Max(0, (Cpu(x.P) - x.Cpu).TotalMilliseconds) * 100 / maximo })
             .GroupBy(x => x.P.ProcessName)
-            .Select(g => new { g.Key, Uso = g.Sum(x => x.Uso), MB = g.Sum(x => x.P.WorkingSet64) >> 20, Janela = g.Any(x => x.P.MainWindowHandle != IntPtr.Zero) })
+            .Select(g => new { g.Key, Uso = g.Sum(x => x.Uso), MB = g.Sum(x => ram(x.P)) >> 20, Janela = g.Any(x => x.P.MainWindowHandle != IntPtr.Zero) })
             .OrderByDescending(x => x.MB)
             .Select(x => new Item { Nome = x.Key, Status = x.MB + " MB", Detalhe = x.Uso.ToString("N1") + "%", Extra = x.Janela ? "Janela aberta" : "Segundo plano" })
             .ToList();
@@ -142,7 +145,7 @@ static partial class Sistema
         return alvos().Count > 0 ? nome + ": não fechou ou reabriu sozinho." : null;
     }
 
-    // ---------- Inicialização (mesmas chaves do Gerenciador de Tarefas) ----------
+    // ---------- Registro do usuário ----------
 
     static object Ler(string chave, string valor)
     {
@@ -152,45 +155,6 @@ static partial class Sistema
     static void Gravar(string chave, string valor, object dado, RegistryValueKind tipo)
     {
         using (var k = Registry.CurrentUser.CreateSubKey(chave)) k.SetValue(valor, dado, tipo);
-    }
-
-    static Item ItemInicio(string nome, string chave)
-    {
-        return new Item { Nome = nome, Status = Desativado(Registry.CurrentUser, chave, nome) ? "Desativado" : "Ativo", Detalhe = "Programa", Chave = chave, Valor = nome };
-    }
-
-    public static List<Item> Inicializacao()
-    {
-        var itens = new List<Item>();
-        using (var run = Registry.CurrentUser.OpenSubKey(Base + @"\Run"))
-            if (run != null)
-                foreach (var n in run.GetValueNames().Where(n => n != ""))
-                    itens.Add(ItemInicio(n, Aprovados + "Run"));
-
-        string pasta = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-        if (Directory.Exists(pasta))
-            foreach (var f in Directory.GetFiles(pasta).Select(Path.GetFileName).Where(f => f != "desktop.ini"))
-                itens.Add(ItemInicio(f, Aprovados + "StartupFolder"));
-
-        // State 2 = ativo, 1 = desativado pelo usuário; os demais são definidos pelo app ou por política.
-        using (var loja = Registry.CurrentUser.OpenSubKey(Loja))
-            if (loja != null)
-                foreach (var app in loja.GetSubKeyNames())
-                    using (var k = loja.OpenSubKey(app))
-                        foreach (var tarefa in k.GetSubKeyNames())
-                        {
-                            string chave = Loja + "\\" + app + "\\" + tarefa;
-                            object estado = Ler(chave, "State");
-                            if (!(estado is int) || ((int)estado != 1 && (int)estado != 2)) continue;
-                            itens.Add(new Item { Nome = app.Split('_')[0] + " (" + tarefa + ")", Status = (int)estado == 2 ? "Ativo" : "Desativado", Detalhe = "App da Loja", Chave = chave, Valor = "State" });
-                        }
-        return itens;
-    }
-
-    public static void InverterInicio(Item i)
-    {
-        if (i.Detalhe == "App da Loja") { Gravar(i.Chave, i.Valor, i.Ativo ? 1 : 2, RegistryValueKind.DWord); return; }
-        Aprovar(i.Chave, i.Valor, !i.Ativo);
     }
 
     // ---------- Desinstalar ----------
@@ -363,42 +327,15 @@ static partial class Sistema
         };
     }
 
-    public static Item Registro(string nome, string chave, string valor, string ganho, string obs)
+    // "outro": "chave|valor" que precisa mudar junto.
+    public static Item Registro(string nome, string chave, string valor, string ganho, string obs, string outro = null)
     {
+        var valores = new[] { chave + "|" + valor, outro }.Where(x => x != null).Select(x => x.Split('|')).ToList();
         return new Item
         {
-            Nome = nome, Detalhe = ganho, Extra = obs, Status = 0.Equals(Ler(chave, valor)) ? "Desativado" : "Ativo",
-            Direto = ativar => Gravar(chave, valor, ativar ? 1 : 0, RegistryValueKind.DWord)
+            Nome = nome, Detalhe = ganho, Extra = obs, Status = valores.All(v => 0.Equals(Ler(v[0], v[1]))) ? "Desativado" : "Ativo",
+            Direto = ativar => valores.ForEach(v => Gravar(v[0], v[1], ativar ? 1 : 0, RegistryValueKind.DWord))
         };
-    }
-
-    public static List<Item> Recursos()
-    {
-        const string xbox = "Mantenha se usa jogos Xbox/Game Pass";
-        const string gerenciado = "O navegador mostra \"gerenciado\"; é normal";
-        var busca = Servico("Indexação da pesquisa", "WSearch", "Automatic", "Busca de arquivos e do Outlook fica lenta", "Menos disco e CPU");
-        if (busca != null) busca.Ligar += "; Start-Service WSearch";
-        return new[] {
-            Politica("Edge em segundo plano", "Libera RAM com o Edge fechado", gerenciado,
-                @"SOFTWARE\Policies\Microsoft\Edge|BackgroundModeEnabled|0"),
-            Politica("Brave em segundo plano", "Libera RAM com o Brave fechado", gerenciado,
-                @"SOFTWARE\Policies\BraveSoftware\Brave|BackgroundModeEnabled|0"),
-            Animacoes(),
-            Hibernacao(),
-            busca,
-            Registro("Transparência", Base + @"\Themes\Personalize", "EnableTransparency", "Menos uso da placa de vídeo", ""),
-            Servico("Telemetria do Windows", "DiagTrack", "Automatic", "Em PC de empresa, confirme com a TI"),
-            Servico("Mapas offline", "MapsBroker", "Automatic", ""),
-            Servico("Fax", "Fax", "Manual", ""),
-            Servico("Modo demonstração de loja", "RetailDemo", "Manual", ""),
-            Servico("Xbox: login", "XblAuthManager", "Manual", xbox),
-            Servico("Xbox: jogos salvos", "XblGameSave", "Manual", xbox),
-            Servico("Xbox: rede", "XboxNetApiSvc", "Manual", xbox),
-            Registro("Gravação de jogos (Game DVR)", @"System\GameConfigStore", "GameDVR_Enabled", "Jogos mais leves", ""),
-            Registro("Busca do Bing no menu Iniciar", Base + @"\Search", "BingSearchEnabled", "Pesquisa mais rápida", "Vale após reiniciar"),
-            Registro("Instalação automática de apps sugeridos", Base + @"\ContentDeliveryManager", "SilentInstalledAppsEnabled", "Menos downloads", ""),
-            Registro("Dicas e sugestões do Windows", Base + @"\ContentDeliveryManager", "SubscribedContent-338389Enabled", "Menos avisos", ""),
-        }.Where(i => i != null).ToList();
     }
 
     public static void InverterRecursos(List<Item> itens)
@@ -415,7 +352,7 @@ static partial class Sistema
 
     public static string Conferir(List<Item> antes, List<Item> depois)
     {
-        return Erros(antes.Where(a => depois.Any(d => d.Nome == a.Nome && d.Status == a.Status)).Select(a => a.Nome + ": o Windows não aceitou a mudança.")
+        return Erros(antes.Where(a => !a.Reiniciar && depois.Any(d => d.Nome == a.Nome && d.Status == a.Status)).Select(a => a.Nome + ": o Windows não aceitou a mudança.")
             .Concat(depois.Where(d => d.Status == "Sem efeito" && antes.Any(a => a.Nome == d.Nome)).Select(d => d.Nome + ": sem efeito até agora. Reinicie e confira.")));
     }
 
@@ -479,7 +416,8 @@ static partial class Sistema
 
 static class Visual
 {
-    public static readonly Color Azul = Color.FromArgb(37, 99, 235), Escuro = Color.FromArgb(24, 32, 47), Realce = Color.FromArgb(45, 57, 78), Apagado = Color.FromArgb(160, 172, 192), Cinza = Color.FromArgb(90, 98, 112);
+    public static readonly Color Azul = Color.FromArgb(37, 99, 235), Escuro = Color.FromArgb(24, 32, 47), Realce = Color.FromArgb(45, 57, 78), Apagado = Color.FromArgb(160, 172, 192), Cinza = Color.FromArgb(90, 98, 112),
+        Texto = Color.FromArgb(31, 41, 55), Borda = Color.FromArgb(214, 220, 229), Fundo = Color.FromArgb(247, 249, 252), Escolhido = Color.FromArgb(226, 236, 254), Verde = Color.FromArgb(21, 128, 61), Vermelho = Color.FromArgb(185, 28, 28);
 
     // Só a ação principal de cada tela é azul.
     public static Button Botao(Button b, bool principal = false)
@@ -488,49 +426,116 @@ static class Visual
         b.Padding = new Padding(4, 2, 4, 2);
         Action pintar = () =>
         {
-            b.BackColor = !b.Enabled ? Color.FromArgb(238, 240, 243) : principal ? Azul : Color.White;
-            b.ForeColor = principal ? Color.White : Color.FromArgb(31, 41, 55);
-            b.FlatAppearance.BorderColor = principal && b.Enabled ? Azul : Color.FromArgb(200, 205, 213);
+            var cor = b.Tag is Color ? (Color)b.Tag : Azul; // o de encerrar é vermelho
+            b.BackColor = !b.Enabled ? Color.FromArgb(238, 240, 243) : principal ? cor : Color.White;
+            b.ForeColor = principal ? Color.White : Texto;
+            b.FlatAppearance.BorderColor = principal && b.Enabled ? cor : Color.FromArgb(200, 205, 213);
         };
         b.EnabledChanged += (s, e) => pintar();
+        b.TextChanged += (s, e) => pintar(); // ligar e encerrar é o mesmo botão: a cor muda com o texto
         pintar();
         return b;
+    }
+
+    // Botão de escolha: um do grupo fica marcado.
+    static RadioButton Opcao(RadioButton b, Color marcado, Color letra)
+    {
+        b.Appearance = Appearance.Button;
+        b.FlatStyle = FlatStyle.Flat;
+        b.BackColor = Color.White;
+        b.FlatAppearance.CheckedBackColor = marcado;
+        Action pintar = () => { b.ForeColor = b.Checked ? letra : Texto; b.FlatAppearance.BorderColor = b.Checked ? Azul : Borda; b.FlatAppearance.MouseOverBackColor = b.Checked ? marcado : Fundo; };
+        b.CheckedChanged += (s, e) => pintar();
+        pintar();
+        return b;
+    }
+    public static RadioButton Modo(string texto) { return Opcao(new RadioButton { Text = texto, AutoSize = true, Margin = new Padding(0), Padding = new Padding(12, 2, 12, 2) }, Azul, Color.White); }
+
+    // Cartão com o ícone em cima e o nome embaixo.
+    public static RadioButton Cartao(string nome, Image icone, Size tamanho)
+    {
+        return Opcao(new RadioButton { Text = nome, Image = icone, Size = tamanho, AutoEllipsis = true, UseMnemonic = false, TextAlign = ContentAlignment.MiddleCenter, TextImageRelation = TextImageRelation.ImageAboveText, Margin = new Padding(0, 0, 8, 0) }, Escolhido, Texto);
+    }
+
+    public static Image Mais(int lado)
+    {
+        var b = new Bitmap(lado, lado);
+        using (var g = Graphics.FromImage(b))
+        using (var p = new Pen(Azul, lado / 12f)) { g.DrawLine(p, lado / 2, lado / 5, lado / 2, lado * 4 / 5); g.DrawLine(p, lado / 5, lado / 2, lado * 4 / 5, lado / 2); }
+        return b;
+    }
+
+    // Símbolo de desligar: o círculo aberto em cima e o traço.
+    public static void Desligar(Graphics g, float x, float y, float lado, Color cor)
+    {
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using (var p = new Pen(cor, lado / 7) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round })
+        {
+            g.DrawArc(p, x, y + lado * 0.08f, lado, lado, 310, 280);
+            g.DrawLine(p, x + lado / 2, y, x + lado / 2, y + lado * 0.5f);
+        }
+    }
+    public static Image Desligar(int lado)
+    {
+        var b = new Bitmap(lado, lado);
+        using (var g = Graphics.FromImage(b)) Desligar(g, lado * 0.12f, lado * 0.08f, lado * 0.74f, Color.White);
+        return b;
+    }
+
+    public static void Contorno(Control c)
+    {
+        c.Paint += (s, e) => { using (var p = new Pen(Borda)) e.Graphics.DrawRectangle(p, 0, 0, c.Width - 1, c.Height - 1); };
+        c.Resize += (s, e) => c.Invalidate();
     }
 }
 
 class Janela : Form
 {
     readonly Label memoria = new Label { Dock = DockStyle.Bottom, ForeColor = Visual.Apagado, TextAlign = ContentAlignment.MiddleCenter };
-    readonly CheckBox energia = new CheckBox { AutoSize = true, AutoCheck = false, Text = "Desempenho Máximo", Margin = new Padding(12, 8, 12, 3) };
-    readonly Button turbo = new Button { AutoSize = true };
-    readonly CheckBox jogo = new CheckBox { AutoSize = true, Text = "Modo jogo", Margin = new Padding(3, 8, 12, 3) };
-    const string Adicionar = "Adicionar jogo...";
-    readonly FlowLayoutPanel opcoes = new FlowLayoutPanel { AutoSize = true, Visible = false, Margin = new Padding(0, 6, 0, 0) };
-    readonly ComboBox jogos = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Jogo ou app" };
+    readonly CheckBox energia = new CheckBox { AutoSize = true, AutoCheck = false, Text = "Desempenho Máximo", Margin = new Padding(16, 7, 3, 3) };
+    Image desligar;
+    readonly Button turbo = new Button { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, TextImageRelation = TextImageRelation.ImageBeforeText, Margin = new Padding(0, 4, 12, 0) };
+    readonly Label estado = new Label { AutoSize = true, Margin = new Padding(0, 14, 0, 0) };
+    readonly RadioButton soTurbo = Visual.Modo("Modo turbo"), jogo = Visual.Modo("Modo jogo");
+    const string Adicionar = "Adicionar app ou jogo...";
+    readonly FlowLayoutPanel opcoes = new FlowLayoutPanel { AutoSize = true, Visible = false, Margin = new Padding(0, 8, 0, 0) };
+    readonly FlowLayoutPanel jogos = new FlowLayoutPanel { AutoSize = true, Visible = false, Margin = new Padding(0, 12, 0, 0), AccessibleName = "Apps e jogos" }; // um cartão para cada, e o de adicionar no fim
     readonly ComboBox resolucao = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Resolução no jogo" };
-    readonly CheckBox cheia = new CheckBox { AutoSize = true, Text = "Tela cheia (se o jogo ou app permitir)", Margin = new Padding(12, 6, 3, 3) };
+    readonly CheckBox cheia = new CheckBox { AutoSize = true, Text = "Tela cheia", Margin = new Padding(12, 6, 12, 3) };
     readonly Button esquecer = new Button { AutoSize = true, Text = "Tirar da lista" };
     readonly ToolTip dica = new ToolTip();
-    bool mostrandoJogos;
-    readonly Button voltar = new Button { AutoSize = true, Anchor = AnchorStyles.None, Text = TextoVoltar };
-    readonly TableLayoutPanel telaJogo = new TableLayoutPanel { Dock = DockStyle.Fill, Visible = false }; // no modo jogo, só o botão de reativar
+    bool mostrandoTela;
+    readonly CheckBox comBotao = new CheckBox { AutoSize = true, Text = "Botão de encerrar na tela", Margin = new Padding(16, 12, 0, 0) };
+    public readonly BotaoDesligar Flutuante = new BotaoDesligar();
+    readonly Button voltar = new Button { Dock = DockStyle.Fill, Text = TextoVoltar, Tag = Visual.Vermelho, TextImageRelation = TextImageRelation.ImageBeforeText, Margin = new Padding(0, 14, 0, 8) };
+    readonly TableLayoutPanel telaJogo = new TableLayoutPanel { Dock = DockStyle.Fill, Visible = false, BackColor = Visual.Escuro, ColumnCount = 2, RowCount = 4 }; // no modo jogo, a janela encolhe e mostra só isto
+    readonly Label situacao = new Label { AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+    readonly PictureBox iconeJogo = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, Margin = new Padding(0, 0, 10, 0) };
+    readonly Label nomeJogo = new Label { Dock = DockStyle.Fill, AutoEllipsis = true, UseMnemonic = false, ForeColor = Color.White, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0) };
+    readonly Label recado = new Label { AutoSize = true, Margin = new Padding(0) };
+    Stopwatch abrindo; // desde que a área de trabalho saiu; null depois que o app ou jogo aparece
+    bool pequena, maximizada, nasceuPequena;
+    Rectangle grande; // a janela antes de encolher
     const string TextoVoltar = "Encerrar Modo Turbo";
     const string AvisoReiniciar = "A área de trabalho não voltou.\n\nREINICIE O PC: Ctrl+Alt+Del, botão de energia, Reiniciar.";
-    readonly Label observacao = new Label { AutoSize = true, Visible = false, Margin = new Padding(3, 6, 3, 6), Text =
-        "O jogo abre com prioridade. A área de trabalho, o Windows Update, a pesquisa e a impressora param.\n"
+    readonly Label observacao = new Label { AutoSize = true, ForeColor = Visual.Cinza, Margin = new Padding(0, 10, 0, 4) };
+    const string SobreTurbo = "Fecha os programas que não estão marcados abaixo, para serviços dispensáveis e tira as animações. A área de trabalho continua normal.\n⚠ Salve seu trabalho antes.",
+        SobreJogo = "Abre o app ou jogo com prioridade e para também a área de trabalho, o Windows Update, a pesquisa e a impressora.\n"
         + "⚠ Salve tudo antes: os outros programas, menos os marcados abaixo, são fechados à força.\n"
-        + "Para sair: Alt+Tab até o Otimizador e \"Encerrar Modo Turbo\". Se a tela não voltar, reinicie o PC." };
+        + "Para sair: o botão de desligar na borda da tela, ou Alt+Tab até o Otimizador. Se a tela não voltar, reinicie o PC.";
     string avisoJogo = "";
     public readonly NotifyIcon Bandeja = new NotifyIcon { Text = "Otimizador", ContextMenuStrip = new ContextMenuStrip() };
     readonly Pagina paginaTurbo, paginaLimpeza;
     bool saindo, avisouBandeja;
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern int RegisterWindowMessageW(string nome);
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(IntPtr janela, int modo);
     public static readonly int PedidoAbrir = RegisterWindowMessageW("OtimizadorAbrir"); // enviado por quem abre o programa pela segunda vez
     public readonly Monitoramento Monitor;
     public bool LerPontosAoAbrir = true; // os testes desligam, para não pedir administrador
     public readonly Func<Func<Task<string>>, Task> prepararTurbo; // bloqueia o botão enquanto a tarefa roda e mostra o resultado
-    readonly FlowLayoutPanel controles = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, 6) };
+    readonly FlowLayoutPanel controles = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, BackColor = Visual.Fundo, Padding = new Padding(14, 12, 14, 12) };
     readonly Panel lateral = new Panel { Dock = DockStyle.Left, BackColor = Visual.Escuro };
     readonly TabControl abas = new TabControl { Dock = DockStyle.Fill, Appearance = TabAppearance.FlatButtons, SizeMode = TabSizeMode.Fixed, ItemSize = new Size(0, 1), TabStop = false }; // sem as orelhas: quem troca é o menu lateral
 
@@ -545,33 +550,36 @@ class Janela : Form
         StartPosition = FormStartPosition.CenterScreen;
 
         lateral.Width = DeviceDpi * 2;
-        controles.Controls.Add(Visual.Botao(turbo, true));
-        controles.Controls.Add(jogo);
-        controles.Controls.Add(energia);
-        controles.SetFlowBreak(energia, true);
-        Visual.Botao(voltar, true);
+        var modos = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0) };
+        modos.Controls.AddRange(new Control[] { soTurbo, jogo });
         MontarOpcoes();
-        controles.Controls.Add(opcoes);
-        controles.SetFlowBreak(opcoes, true);
-        controles.Controls.Add(observacao);
-        observacao.MaximumSize = new Size(ClientSize.Width - lateral.Width - DeviceDpi / 4, 0);
-        jogo.CheckedChanged += (s, e) => { observacao.Visible = opcoes.Visible = jogo.Checked; MostrarEnergia(); };
-        voltar.Font = new Font(Font.FontFamily, 18, FontStyle.Bold);
-        voltar.Padding = new Padding(DeviceDpi / 4);
-        telaJogo.Controls.Add(voltar);
-        Controls.Add(telaJogo);
-        voltar.Click += async (s, e) =>
+        controles.Controls.AddRange(new Control[] { modos, energia, jogos, opcoes, observacao, Visual.Botao(turbo, true), estado, comBotao });
+        foreach (Control c in new Control[] { energia, jogos, opcoes, observacao }) controles.SetFlowBreak(c, true);
+        Visual.Contorno(controles);
+        controles.Resize += (s, e) =>
         {
-            voltar.Enabled = false;
-            voltar.Text = "Encerrando, aguarde...";
-            turbo.Enabled = false; // a janela normal pode aparecer antes de o turbo terminar de desligar
-            string aviso = await SairDoJogo();
-            turbo.Enabled = voltar.Enabled = true;
-            voltar.Text = TextoVoltar;
-            MostrarModoJogo();
-            MostrarEnergia();
-            Avisar(aviso);
+            if (observacao.MaximumSize.Width == LarguraLivre) return;
+            observacao.MaximumSize = new Size(LarguraLivre, 0);
+            AjustarCartoes();
+            // A altura já foi decidida com a largura antiga: arruma de novo quando esta volta terminar, senão o botão pode ficar cortado.
+            if (IsHandleCreated) BeginInvoke(new Action(() => { if (!IsDisposed) controles.Parent.PerformLayout(controles, "Bounds"); }));
         };
+        jogo.CheckedChanged += (s, e) =>
+        {
+            controles.SuspendLayout();
+            jogos.Visible = opcoes.Visible = jogo.Checked;
+            controles.Controls.SetChildIndex(jogos, 2); // ao aparecer pela primeira vez, o Windows Forms troca os dois de lugar
+            MostrarEnergia();
+            controles.ResumeLayout();
+        };
+        soTurbo.Checked = true;
+        MontarTelaJogo();
+        dica.SetToolTip(comBotao, "Com o turbo ligado, um botão translúcido fica escondido na borda da tela, por cima do app ou jogo.\nPasse o mouse nele para aparecer; arraste para mudar de lugar.");
+        comBotao.Checked = Flutuante.Ligado;
+        comBotao.CheckedChanged += (s, e) => { Flutuante.Ligado = comBotao.Checked; Flutuante.Salvar(); MostrarBotao(); };
+        turbo.EnabledChanged += (s, e) => MostrarBotao(); // some enquanto liga ou desliga
+        Flutuante.AoClicar = () => Encerrar(true);
+        voltar.Click += async (s, e) => { if (!Sistema.ModoJogo || ConfirmarFim(this)) await EncerrarJogo(); };
         FormClosing += (s, e) =>
         {
             // Desligar ou reiniciar o PC nunca é impedido.
@@ -591,23 +599,36 @@ class Janela : Form
             e.Cancel = true;
             if (e.CloseReason == CloseReason.UserClosing) Avisar(ocupado ?? "Clique em \"Encerrar Modo Turbo\" antes de fechar.");
         };
-        // Nunca deixa o PC sem área de trabalho e sem o botão que a traz de volta.
-        FormClosed += (s, e) => { if (e.CloseReason != CloseReason.WindowsShutDown) Sistema.AbrirAreaDeTrabalho(); };
+        FormClosed += (s, e) =>
+        {
+            // Nunca deixa o PC sem área de trabalho e sem o botão que a traz de volta.
+            if (e.CloseReason != CloseReason.WindowsShutDown) { Sistema.AbrirAreaDeTrabalho(); return; }
+            try { Sistema.DevolverAoDesligar(); } catch (Exception) { } // um aviso aqui prenderia o desligamento
+        };
 
         var geral = Aba("Visão geral", "As peças do seu PC e o que dá para melhorar.", new[] { "Item", "Neste PC", "Situação", "Dica" }, null, Sistema.VisaoGeral, null, null);
-        geral.Intervalo = 30;
         geral.Lista.CheckBoxes = false;
         geral.Lista.MultiSelect = false;
         var larguras = new[] { 1.9, 4.2, 1.2, 4.2 };
         for (int i = 0; i < larguras.Length; i++) geral.Lista.Columns[i].Width = (int)(DeviceDpi * larguras[i]);
         Quadro(geral, "Dica", Sistema.Recomendacoes, i => i.Nome + ": " + i.Status + "\r\n" + (i.Extra == "" ? "Nada a fazer." : i.Extra));
 
-        var modo = Aba("Jogo e turbo", "Deixe o PC livre para o jogo. Marque o que deve continuar aberto; o resto é fechado, e de novo se tentar voltar.", new[] { "Continua aberto", "Memória", "CPU", "Situação" }, null, Sistema.ListaTurbo, null, null);
+        var modo = Aba("Jogo e turbo", "Deixe o PC livre para o jogo e veja o ganho medido.", new[] { "Continua aberto", "Memória", "CPU", "Situação" }, null, Sistema.ListaTurbo, null, null);
         modo.Intervalo = 5;
         paginaTurbo = modo;
+        larguras = new[] { 2.4, 0.95, 0.75 };
+        for (int i = 0; i < larguras.Length; i++) modo.Lista.Columns[i].Width = (int)(DeviceDpi * larguras[i]);
+        QuadroResultado(modo);
         Lembrar(modo, "excecoes.txt");
+        // Em tela baixa, a lista precisa do espaço da explicação; o aviso de salvar também aparece ao clicar.
+        modo.Lista.Parent.Resize += (s, e) => observacao.Visible = modo.Lista.Parent.Height > DeviceDpi * 6;
+        // Entre o título e a lista, com um espaço antes dela.
+        int lugar = modo.Lista.Parent.Controls.IndexOf(modo.Rodape) + 1;
         modo.Lista.Parent.Controls.Add(controles);
-        modo.Lista.Parent.Controls.SetChildIndex(controles, modo.Lista.Parent.Controls.IndexOf(modo.Rodape) + 1); // logo abaixo do título
+        modo.Lista.Parent.Controls.SetChildIndex(controles, lugar);
+        var espaco = new Panel { Dock = DockStyle.Top, Height = DeviceDpi / 8 };
+        modo.Lista.Parent.Controls.Add(espaco);
+        modo.Lista.Parent.Controls.SetChildIndex(espaco, lugar);
 
         var abertos = Aba("Aplicativos abertos", "Marque o que quer fechar. Sua escolha fica salva.", new[] { "Nome", "Memória", "CPU", "Situação" }, "Fechar marcados", Sistema.Abertos,
             "Salve seu trabalho. Fechar?", itens => Sistema.Erros(Sistema.FecharTodos(itens)));
@@ -622,9 +643,7 @@ class Janela : Form
             abertos.Enchendo = false;
             if (!marcar) Sistema.SalvarLinhas("fechar.txt", new string[0]);
         });
-        Aba("Iniciar com o Windows", "Menos programas aqui, PC ligando mais rápido.", new[] { "Nome", "Status", "Tipo" }, "Ativar/desativar marcados", Sistema.Inicializacao,
-            null, itens => { itens.ForEach(Sistema.InverterInicio); return Sistema.Conferir(itens, Sistema.Inicializacao()); }).Intervalo = 5;
-        var partidas = Aba("O que abre sozinho", "Programas, tarefas e serviços que não são do Windows. Clique em uma linha para ver o que ela faz.", new[] { "Nome", "Status", "Situação", "Uso agora", "Quando abre", "Feito por" }, "Ativar/desativar marcados", Sistema.PartidasComUso,
+        var partidas = Aba("O que abre sozinho", "O que liga junto com o PC e não é do Windows. Menos itens, PC mais leve. Clique em uma linha para ver o que ela faz.", new[] { "Nome", "Status", "Situação", "Uso agora", "Quando abre", "Feito por" }, "Ativar/desativar marcados", Sistema.PartidasComUso,
             "Ativar ou desativar estes itens? Dá para voltar atrás nesta tela.", Sistema.InverterPartidas);
         partidas.Botao("Remover de vez...", async () =>
         {
@@ -641,8 +660,8 @@ class Janela : Form
             "Apps da Loja: são removidos na hora, com os dados.\nProgramas: abre o desinstalador de cada um, um por vez.\n\nDesinstalar?", itens => Sistema.Erros(itens.Select(Sistema.Desinstalar)));
         apps.Andamento = "Desinstalando, aguarde...\nSe abrir uma janela, termine nela.";
         apps.Botao("Abrir a lista do Windows...", () => Process.Start("ms-settings:appsfeatures"));
-        Aba("Recursos do Windows", "Desative o que não usa. Dá para reativar quando quiser.", new[] { "Nome", "Status", "Ganho", "O que muda" }, "Ativar/desativar marcados", Sistema.Recursos,
-            null, itens => { Sistema.InverterRecursos(itens); return Sistema.Conferir(itens, Sistema.Recursos()); }).Intervalo = 5;
+        Aba("Ajustes do Windows", "Só o que deixa de rodar, baixar ou desenhar algo. Dá para voltar atrás quando quiser.", new[] { "Nome", "Status", "Ganho", "O que muda" }, "Ativar/desativar marcados", Sistema.Recursos,
+            "Alguns itens só valem depois de reiniciar o PC. Continuar?", itens => { Sistema.InverterRecursos(itens); return Sistema.Conferir(itens, Sistema.Recursos()); }).Intervalo = 5;
         var politicas = Aba("Políticas", "Ajustes avançados. Clique em uma linha para ver os detalhes.", new[] { "Nome", "Status", "Neste Windows", "Ganho", "Risco" }, "Ativar/desativar marcados", Sistema.PoliticasET,
             "Itens com ⚠ podem não funcionar aqui. Reinicie o PC depois. Continuar?", itens => { Sistema.InverterRecursos(itens); return Sistema.Conferir(itens, Sistema.PoliticasET()); });
         politicas.Intervalo = 10;
@@ -673,6 +692,7 @@ class Janela : Form
         for (int i = 0; i < larguras.Length; i++) sensores.Lista.Columns[i].Width = (int)(DeviceDpi * larguras[i]);
         sensores.Intervalo = -1; // os valores têm o próprio relógio
         Monitor = new Monitoramento(this, sensores);
+        Flutuante.Owner = Monitor.Painel.Dona; // dona invisível: continua na tela com a janela minimizada ou escondida
         var pontos = Aba("Restauração", "Volte o Windows para um dia em que ele estava bem.", new[] { "Nome", "Número", "Data" }, "Voltar para o ponto marcado", Sistema.Pontos,
             "O PC vai REINICIAR agora. Salve tudo.\nProgramas e drivers voltam a essa data; seus documentos não mudam. Continuar?", Sistema.VoltarPonto);
         pontos.Botao("Criar ponto agora", async () =>
@@ -715,7 +735,7 @@ class Janela : Form
         prepararTurbo = async tarefa =>
         {
             turbo.Enabled = false;
-            turbo.Text = "Preparando, aguarde...";
+            turbo.Text = "Medindo e preparando, aguarde...";
             string mensagem = null;
             try { mensagem = await tarefa(); }
             catch (Exception x) { mensagem = x.Message; }
@@ -723,7 +743,7 @@ class Janela : Form
             MostrarEnergia();
             turbo.Enabled = true;
             MostrarMemoria();
-            if (mensagem != null) { Avisar(mensagem); await modo.Rodar(null); }
+            if (mensagem != null) { if (mensagem != "") Avisar(mensagem); await modo.Rodar(null); }
             if (Sistema.Economizando) await Task.Run((Action)Sistema.Enxugar);
         };
         turbo.Click += async (s, e) =>
@@ -738,7 +758,7 @@ class Janela : Form
         MostrarModoJogo();
         MostrarEnergia();
         MostrarMemoria();
-        if (Sistema.TurboLigado) abas.SelectedTab = (TabPage)modo.Lista.Parent; // o botão de encerrar está lá
+        Load += (s, e) => { if (Sistema.TurboLigado) abas.SelectedTab = (TabPage)modo.Lista.Parent; }; // o botão de encerrar está lá; antes de a janela existir, o menu não acompanharia
         MontarBandeja();
         Resize += (s, e) => { if (WindowState == FormWindowState.Minimized) Sistema.Enxugar(); };
         // Telas caras de ler (abrem o PowerShell) só se atualizam quando você volta para o programa.
@@ -749,12 +769,15 @@ class Janela : Form
         relogio.Tick += (s, e) =>
         {
             MostrarModoJogo();
-            relogio.Interval = Sistema.ModoJogo && !Sistema.TelaPendente ? 5000 : 2000;
+            MostrarBotao();
+            relogio.Interval = Sistema.ModoJogo && !Sistema.TelaPendente && abrindo == null ? 5000 : 2000;
             if (WindowState != FormWindowState.Minimized) MostrarMemoria();
             var p = atual();
             if (p != null && turbo.Enabled && WindowState != FormWindowState.Minimized && p.Intervalo > 0 && p.Idade >= p.Intervalo) { var t = p.Renovar(); }
             Sistema.VigiarReabertos();
-            if (!Sistema.ModoJogo) { Sistema.NotarTelaCheia(); return; }
+            Sistema.NotarTelaCheia();
+            Sistema.AnotarPartida();
+            if (!Sistema.ModoJogo) { if (Sistema.TurboLigado) Sistema.PriorizarJogo(true); return; }
             // Falha aqui (ex.: antivírus) não pode abrir um aviso sobre o jogo a cada volta.
             try { if (!Sistema.VigiaAtivo) Sistema.LancarVigia(); } catch (Exception) { }
             Sistema.PriorizarJogo();
@@ -767,7 +790,16 @@ class Janela : Form
             if (!geral.Lista.Visible || WindowState == FormWindowState.Minimized || Sistema.Economizando) return;
             foreach (ListViewItem l in geral.Lista.Items) if (l.Text == "Ligado há") l.SubItems[1].Text = Sistema.Duracao(Sistema.LigadoHa);
         };
-        FormClosed += (s, e) => { relogio.Dispose(); segundos.Dispose(); };
+        FormClosed += (s, e) => { relogio.Dispose(); segundos.Dispose(); Flutuante.Dispose(); Sistema.FecharPartida(); };
+        // O PC foi desligado com o turbo ligado: ele já acabou, mas com a Inicialização Rápida os serviços não voltam sozinhos, e religar pede administrador.
+        Shown += async (s, e) =>
+        {
+            if (!Sistema.SobrouTurbo || Sistema.ModoJogo) return;
+            var parados = Sistema.ParadosPeloTurbo();
+            bool religar = parados.Count > 0 && MessageBox.Show(this, "Estes serviços continuam parados desde a última vez que você usou o modo turbo, porque a Inicialização Rápida do Windows não os religa quando o PC liga:\n\n" + string.Join(", ", parados)
+                + "\n\nReligar agora? Pede administrador.\nSe escolher Não, eles voltam quando você usar \"Reiniciar\" no Windows.", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+            await prepararTurbo(() => Task.Run(() => Sistema.ArrumarSobra(religar)));
+        };
     }
 
     // ---------- Ícone perto do relógio ----------
@@ -787,11 +819,12 @@ class Janela : Form
         foreach (var velho in menu.Cast<ToolStripItem>().ToList()) velho.Dispose(); // também tira do menu
         menu.Add("Abrir o Otimizador", null, (s, e) => Abrir());
         menu.Add(new ToolStripSeparator());
-        if (Sistema.ModoJogo) { menu.Add(TextoVoltar, null, (s, e) => { Abrir(); voltar.PerformClick(); }); return; }
-        menu.Add(Sistema.TurboLigado ? TextoVoltar : "Ligar modo turbo", null, async (s, e) => { if (Preparar(paginaTurbo)) await prepararTurbo(AlternarTurbo); });
+        if (Sistema.ModoJogo) { menu.Add(TextoVoltar, null, (s, e) => Encerrar(false)); return; }
+        if (Sistema.TurboLigado) menu.Add(TextoVoltar, null, (s, e) => Encerrar(false));
+        else menu.Add("Ligar modo turbo", null, async (s, e) => { if (Preparar(paginaTurbo)) await prepararTurbo(AlternarTurbo); });
 
         var lista = new ToolStripMenuItem("Modo jogo");
-        Action<string, string, string> jogo = (texto, arquivo, aberto) => lista.DropDownItems.Add(texto.Replace("&", "&&"), null, async (s, e) =>
+        Action<string, string, string> jogo = (texto, arquivo, aberto) => lista.DropDownItems.Add(texto.Replace("&", "&&"), arquivo == null ? null : Sistema.Icone(arquivo), async (s, e) =>
         {
             if (!Preparar(paginaTurbo)) return;
             string escolhido = arquivo ?? AdicionarJogo();
@@ -821,9 +854,45 @@ class Janela : Form
     public void Abrir()
     {
         Show();
-        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9); // 9 = como estava antes de minimizar, também se era maximizada
         Activate();
     }
+
+    // Pelo ícone perto do relógio ou pelo botão na borda da tela.
+    async void Encerrar(bool pelaBorda)
+    {
+        var frente = Sistema.GetForegroundWindow();
+        if (pelaBorda && Sistema.MostrarPergunta(Handle)) return;
+        if (!pelaBorda) { Abrir(); if (!CanFocus) return; } // uma pergunta aberta bloqueia a janela
+        // Pela borda, a pergunta aparece por cima do jogo, sem trazer o Otimizador; se a resposta for não, o jogo volta para a frente.
+        if (!ConfirmarFim(pelaBorda ? (Form)Flutuante : this)) { if (pelaBorda) Sistema.SwitchToThisWindow(frente, true); return; }
+        if (Sistema.ModoJogo) { Abrir(); await EncerrarJogo(); }
+        else if (Sistema.TurboLigado && Preparar(paginaTurbo)) await prepararTurbo(() => Task.Run((Func<string>)Sistema.DesligarTurbo));
+    }
+
+    bool perguntando;
+    bool ConfirmarFim(Form dona)
+    {
+        if (perguntando) return false; // clique duplo, ou pela borda e pela janela ao mesmo tempo
+        perguntando = true;
+        try { return MessageBox.Show(dona, "Encerrar o modo turbo?\n\nO que está aberto continua aberto, e o Windows volta ao normal.", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes; }
+        finally { perguntando = false; }
+    }
+
+    async Task EncerrarJogo()
+    {
+        voltar.Enabled = false;
+        voltar.Text = "Encerrando, aguarde...";
+        turbo.Enabled = false; // a janela normal pode aparecer antes de o turbo terminar de desligar
+        string aviso = await SairDoJogo();
+        turbo.Enabled = voltar.Enabled = true;
+        voltar.Text = TextoVoltar;
+        MostrarModoJogo();
+        MostrarEnergia();
+        Avisar(aviso);
+    }
+
+    void MostrarBotao() { Flutuante.Mostrar(comBotao.Checked && turbo.Enabled && Sistema.Economizando); }
 
     // Mostra a janela na tela pedida, para as perguntas e o andamento aparecerem. false se já há uma pergunta ou algo em andamento.
     bool Preparar(Pagina p)
@@ -846,7 +915,7 @@ class Janela : Form
     void MontarMenu()
     {
         var menu = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-        var grupos = new Dictionary<int, string> { { 0, "INÍCIO" }, { 2, "PROGRAMAS" }, { 6, "WINDOWS" }, { 10, "ACOMPANHAR" } };
+        var grupos = new Dictionary<int, string> { { 0, "INÍCIO" }, { 2, "PROGRAMAS" }, { 5, "WINDOWS" }, { 9, "ACOMPANHAR" } };
         var botoes = new List<RadioButton>();
         for (int i = 0; i < abas.TabCount; i++)
         {
@@ -861,6 +930,9 @@ class Janela : Form
             botoes.Add(b);
             menu.Controls.Add(b);
         }
+        // Em janela baixa, a barra de rolagem ocupa parte da largura.
+        Action larguraMenu = () => { bool rola = menu.Controls.Cast<Control>().Sum(c => c.Height + c.Margin.Vertical) > menu.Height; foreach (var b in botoes) b.Width = lateral.Width - (rola ? SystemInformation.VerticalScrollBarWidth : 0); menu.PerformLayout(); };
+        menu.SizeChanged += (s, e) => larguraMenu();
         abas.SelectedIndexChanged += (s, e) => botoes[abas.SelectedIndex].Checked = true; // Ctrl+Tab também troca
         memoria.Height = DeviceDpi * 3 / 8;
         memoria.Font = new Font(Font.FontFamily, 8);
@@ -889,42 +961,120 @@ class Janela : Form
         // Também aparece se o Windows Explorer estiver parado por outro motivo.
         // Numa variável, porque ler Visible antes de a janela aparecer sempre devolve false.
         bool soBotao = ligado || !Sistema.AreaDeTrabalhoAberta;
+        if (soBotao) lateral.Visible = abas.Visible = false;
+        if (soBotao != pequena && WindowState != FormWindowState.Minimized) Encolher(soBotao); // minimizada, espera voltar: mexer agora tiraria o jogo da frente
+        else if (abrindo != null) MostrarSituacao();
         telaJogo.Visible = soBotao;
-        lateral.Visible = abas.Visible = !soBotao;
+        if (!soBotao) lateral.Visible = abas.Visible = true;
+    }
+
+    void MontarTelaJogo()
+    {
+        telaJogo.Padding = new Padding(DeviceDpi / 5, DeviceDpi / 6, DeviceDpi / 5, DeviceDpi / 8);
+        telaJogo.ColumnStyles.Add(new ColumnStyle());
+        telaJogo.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int i = 0; i < 4; i++) telaJogo.RowStyles.Add(i == 2 ? new RowStyle(SizeType.Percent, 100) : new RowStyle());
+        situacao.Font = new Font(Font.FontFamily, 9, FontStyle.Bold);
+        iconeJogo.Size = new Size(DeviceDpi * 3 / 8, DeviceDpi * 3 / 8);
+        nomeJogo.Font = new Font(Font.FontFamily, 13, FontStyle.Bold);
+        voltar.Font = new Font(Font.FontFamily, 12, FontStyle.Bold);
+        voltar.Image = desligar = Visual.Desligar(DeviceDpi * 2 / 9);
+        Visual.Botao(voltar, true);
+        telaJogo.Controls.Add(situacao, 0, 0);
+        telaJogo.Controls.Add(iconeJogo, 0, 1);
+        telaJogo.Controls.Add(nomeJogo, 1, 1);
+        telaJogo.Controls.Add(voltar, 0, 2);
+        recado.Font = new Font(Font.FontFamily, 8);
+        telaJogo.Controls.Add(recado, 0, 3);
+        foreach (Control c in telaJogo.Controls) if (c != iconeJogo && c != nomeJogo) telaJogo.SetColumnSpan(c, 2);
+        Controls.Add(telaJogo);
+    }
+
+    void MostrarSituacao()
+    {
+        // Um minuto é o limite: há jogo que não se deixa reconhecer.
+        if (abrindo != null && (abrindo.Elapsed.TotalSeconds > 60 || Sistema.JogoApareceu())) abrindo = null;
+        situacao.Text = abrindo != null ? "● Abrindo, aguarde..." : Sistema.ModoJogo ? "● Modo turbo ligado" : "● A área de trabalho parou";
+        situacao.ForeColor = abrindo != null ? Color.FromArgb(251, 191, 36) : Color.FromArgb(74, 222, 128);
+        recado.Text = abrindo != null ? "O app ou jogo está abrindo. Aguarde alguns instantes." : "Alt+Tab volta para o app ou jogo.";
+        recado.ForeColor = abrindo != null ? Color.White : Visual.Apagado;
+    }
+
+    void Encolher(bool sim)
+    {
+        pequena = sim;
+        MaximizeBox = !sim;
+        if (!sim)
+        {
+            Bounds = grande;
+            if (nasceuPequena) CenterToScreen();
+            if (maximizada) WindowState = FormWindowState.Maximized;
+            return;
+        }
+        bool jogando = Sistema.ModoJogo; // o Windows Explorer também pode ter parado por outro motivo
+        abrindo = jogando ? Stopwatch.StartNew() : null;
+        MostrarSituacao();
+        nomeJogo.Text = jogando ? Path.GetFileNameWithoutExtension(Sistema.JogoAberto) : "Otimizador";
+        if (iconeJogo.Image != null) iconeJogo.Image.Dispose();
+        iconeJogo.Image = jogando ? Sistema.Icone(Sistema.JogoAberto) : Icon.ToBitmap();
+        maximizada = WindowState == FormWindowState.Maximized;
+        if (maximizada) WindowState = FormWindowState.Normal;
+        nasceuPequena = !IsHandleCreated; // reaberta pelo vigia: ainda não tem lugar na tela
+        grande = Bounds;
+        ClientSize = new Size(DeviceDpi * 15 / 4, DeviceDpi * 2);
+        if (!nasceuPequena) CenterToScreen();
     }
 
     // ---------- Escolha do jogo e da tela dele ----------
 
-    string JogoEscolhido { get { int n = jogos.SelectedIndex; var lista = Sistema.Jogos(); return n >= 0 && n < lista.Count ? lista[n] : null; } }
+    string JogoEscolhido { get { return jogos.Controls.OfType<RadioButton>().Where(c => c.Checked).Select(c => (string)c.Tag).FirstOrDefault(); } }
 
     void MontarOpcoes()
     {
-        Func<string, Label> rotulo = t => new Label { Text = t, AutoSize = true, Margin = new Padding(6, 8, 0, 3) };
-        jogos.Width = DeviceDpi * 5 / 2;
-        resolucao.Width = DeviceDpi * 2;
+        Func<string, Label> rotulo = t => new Label { Text = t, AutoSize = true, Margin = new Padding(0, 8, 0, 3) };
+        resolucao.Width = DeviceDpi * 7 / 4;
+        dica.SetToolTip(cheia, "Se o app ou jogo permitir");
         resolucao.Items.Add("Não mudar");
         resolucao.Items.AddRange(Sistema.Resolucoes().ToArray());
-        opcoes.Controls.AddRange(new Control[] { rotulo("Jogo ou app:"), jogos, Visual.Botao(esquecer), rotulo("Resolução:"), resolucao, cheia });
-        opcoes.SetFlowBreak(esquecer, true);
-        jogos.SelectedIndexChanged += (s, e) => { if (mostrandoJogos) return; if (jogos.Text == Adicionar) { if (AdicionarJogo() == null) MostrarJogos(); } else MostrarTela(); };
+        opcoes.Controls.AddRange(new Control[] { rotulo("Resolução:"), resolucao, cheia, Visual.Botao(esquecer) });
+        var mais = Visual.Botao(new Button { Text = Adicionar, Image = Visual.Mais(DeviceDpi / 3), Size = Cartao, TextImageRelation = TextImageRelation.ImageAboveText, Margin = new Padding(0), Font = new Font(Font.FontFamily, 9) });
+        mais.Click += (s, e) => AdicionarJogo();
+        jogos.Controls.Add(mais);
         // Escolher uma resolução já marca a tela cheia, que é o que se espera; dá para desmarcar.
-        resolucao.SelectedIndexChanged += (s, e) => { if (mostrandoJogos) return; if (resolucao.SelectedIndex > 0 && !cheia.Checked) cheia.Checked = true; else GuardarTela(); };
-        cheia.CheckedChanged += (s, e) => { if (!mostrandoJogos) GuardarTela(); };
+        resolucao.SelectedIndexChanged += (s, e) => { if (mostrandoTela) return; if (resolucao.SelectedIndex > 0 && !cheia.Checked) cheia.Checked = true; else GuardarTela(); };
+        cheia.CheckedChanged += (s, e) => { if (!mostrandoTela) GuardarTela(); };
         esquecer.Click += (s, e) => { Sistema.EsquecerJogo(JogoEscolhido); MostrarJogos(); };
         MostrarJogos();
     }
 
     void GuardarTela() { Sistema.GuardarTela(JogoEscolhido, resolucao.SelectedIndex > 0 ? resolucao.Text : "", cheia.Checked); }
 
+    int LarguraLivre { get { return Math.Max(DeviceDpi, controles.Width - controles.Padding.Horizontal); } }
+    // Cinco apps e o de adicionar cabem numa linha só, também em janela pequena.
+    Size Cartao { get { return new Size(Math.Min(DeviceDpi * 27 / 25, LarguraLivre / 6 - 8), DeviceDpi); } }
+    void AjustarCartoes() { foreach (Control c in jogos.Controls) if (c.Size != Cartao) c.Size = Cartao; }
+
     // O mais recente vem escolhido.
     public void MostrarJogos()
     {
-        mostrandoJogos = true;
-        jogos.Items.Clear();
-        foreach (var arquivo in Sistema.Jogos()) jogos.Items.Add(Path.GetFileNameWithoutExtension(arquivo) + (File.Exists(arquivo) ? "" : " (não encontrado)"));
-        jogos.Items.Add(Adicionar);
-        jogos.SelectedIndex = jogos.Items.Count > 1 ? 0 : -1;
-        mostrandoJogos = false;
+        jogos.SuspendLayout();
+        foreach (var velho in jogos.Controls.OfType<RadioButton>().ToList()) { dica.SetToolTip(velho, null); velho.Image.Dispose(); velho.Dispose(); } // também tira do quadro
+        var lista = Sistema.Jogos();
+        for (int i = 0; i < lista.Count; i++)
+        {
+            string arquivo = lista[i], nome = Path.GetFileNameWithoutExtension(arquivo);
+            bool existe = File.Exists(arquivo);
+            var c = Visual.Cartao(existe ? nome : nome + " (não encontrado)", Sistema.Icone(arquivo), Cartao);
+            c.Tag = arquivo;
+            c.Font = jogos.Controls[jogos.Controls.Count - 1].Font;
+            if (!existe) c.ForeColor = Visual.Apagado;
+            c.Checked = i == 0;
+            dica.SetToolTip(c, arquivo);
+            c.CheckedChanged += (s, e) => { if (c.Checked) MostrarTela(); };
+            jogos.Controls.Add(c);
+            jogos.Controls.SetChildIndex(c, i);
+        }
+        jogos.ResumeLayout();
         MostrarTela();
     }
 
@@ -932,12 +1082,11 @@ class Janela : Form
     {
         string arquivo = JogoEscolhido;
         var tela = Sistema.TelaDoJogo(arquivo ?? "").Split('|');
-        mostrandoJogos = true;
+        mostrandoTela = true;
         resolucao.SelectedIndex = Math.Max(0, resolucao.Items.IndexOf(tela[0]));
         cheia.Checked = tela.Contains("cheia");
         resolucao.Enabled = cheia.Enabled = esquecer.Enabled = arquivo != null;
-        dica.SetToolTip(jogos, arquivo);
-        mostrandoJogos = false;
+        mostrandoTela = false;
     }
 
     // Reabre a área de trabalho e só depois desliga o turbo: recusar o administrador não pode deixar a tela vazia.
@@ -947,17 +1096,19 @@ class Janela : Form
         try
         {
             bool jogando = Sistema.ModoJogo; // o botão também aparece se o Explorer parar por outro motivo
-            string resumo = jogando ? "\n\n" + Sistema.ResumoPrioridade() + "\n\n" + avisoJogo : "";
+            string resumo = "";
+            try { if (jogando) resumo = "\n\n" + (Sistema.FecharPartida() + "\n" + Sistema.ResumoPrioridade()).Trim() + "\n\n" + avisoJogo; }
+            catch (Exception) { } // o resumo não pode impedir a área de trabalho de voltar
             avisoJogo = "";
-            Sistema.EncerrarModoJogo();
+            string falhas = Sistema.EncerrarModoJogo();
             if (!await Task.Run((Func<bool>)Sistema.AbrirAreaDeTrabalho)) return aviso;
-            aviso = "Área de trabalho de volta.";
+            aviso = "Área de trabalho de volta." + (falhas == "" ? "" : "\n\nNem tudo voltou ao normal: " + falhas + "\nReinicie o PC para completar.\n\n");
             if (jogando && Sistema.TurboLigado) aviso += " " + await Task.Run((Func<string>)Sistema.DesligarTurbo);
             return aviso + resumo.TrimEnd();
         }
         catch (Exception x)
         {
-            return aviso + (aviso == AvisoReiniciar ? "" : "\n\nO MODO TURBO CONTINUA LIGADO. Para encerrar, abra \"Jogo e turbo\", desmarque \"Modo jogo\" e clique em \"Encerrar Modo Turbo\".") + "\n\n" + x.Message;
+            return aviso + (aviso == AvisoReiniciar ? "" : "\n\nO MODO TURBO CONTINUA LIGADO. Para encerrar, abra \"Jogo e turbo\", escolha \"Modo turbo\" e clique em \"Encerrar Modo Turbo\".") + "\n\n" + x.Message;
         }
     }
 
@@ -974,16 +1125,15 @@ class Janela : Form
 
     async Task<string> AlternarTurbo()
     {
-        if (Sistema.TurboLigado) return await Task.Run((Func<string>)Sistema.DesligarTurbo);
+        if (Sistema.TurboLigado) return ConfirmarFim(this) ? await Task.Run((Func<string>)Sistema.DesligarTurbo) : null;
         var jogosAbertos = await Task.Run((Func<string[]>)Sistema.JogosEmUso);
-        if (jogosAbertos.Length > 0 && !ContinuarAberto(string.Join(", ", jogosAbertos), "")) return null;
         var apps = await Task.Run(() => Sistema.AbertosTurbo(jogosAbertos));
         var servicos = await Task.Run(() => Sistema.ServicosTurbo());
         if (MessageBox.Show(this, "SALVE SEU TRABALHO. O modo turbo vai:\n\n• Fechar: " + string.Join(", ", apps.Select(i => i.Nome)) + TextoExcecoes(jogosAbertos)
             + "\n\n• Parar os serviços: " + string.Join(", ", servicos) + "\n   (voltam ao desligar o turbo ou reiniciar)"
             + AvisoReabertos
-            + "\n\n• Apagar temporários e logs, e liberar RAM\n\n• Ligar o Desempenho Máximo, sem animações\n\nContinuar?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
-            return await Task.Run(() => Sistema.LigarTurbo(apps, false, jogosAbertos));
+            + "\n\n• Ligar o Desempenho Máximo, sem animações\n\n• Medir o PC antes e depois, por alguns segundos\n\nContinuar?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            return await Task.Run(() => Sistema.ComResultado(jogosAbertos.Length == 0, () => Sistema.LigarTurbo(apps, false, jogosAbertos)));
         return null;
     }
 
@@ -995,33 +1145,22 @@ class Janela : Form
         return nomes.Length == 0 ? "" : "\n\nContinuam abertos: " + string.Join(", ", nomes);
     }
 
-    // Sem isto parecia que nada aconteceu: o modo usa a janela que já está lá em vez de abrir outra.
-    bool ContinuarAberto(string nome, string extra)
-    {
-        return MessageBox.Show(this, "JÁ ESTÁ ABERTO: " + nome + "\n\nO modo não vai abrir de novo: ele continua na janela que já está aberta." + extra
-            + "\n\nPara começar do zero, clique em Cancelar, feche o programa e tente de novo.", Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) == DialogResult.OK;
-    }
-
     public async Task<string> Jogar(string exe, string aberto = null)
     {
-        if (aberto == null && !File.Exists(exe)) return "O jogo não está mais aqui:\n" + exe + "\n\nTire da lista e adicione de novo.";
+        if (aberto == null && !File.Exists(exe)) return "O app ou jogo não está mais aqui:\n" + exe + "\n\nTire da lista e adicione de novo.";
         var tela = Sistema.TelaDoJogo(exe).Split('|');
-        if (aberto == null)
-        {
-            aberto = Sistema.JogoJaAberto(exe);
-            if (aberto != null && !ContinuarAberto(aberto, tela[0] == "" ? "" : "\nEle pode não aceitar a troca de resolução com a janela aberta.")) return null;
-        }
+        bool abrir = false;
+        if (aberto == null) aberto = Sistema.JogoJaAberto(exe) ?? Sistema.JogoPeloAtalho(exe, out abrir);
         var continua = aberto == null ? new string[0] : new[] { aberto };
         var apps = await Task.Run(() => Sistema.AbertosTurbo(continua));
         if (MessageBox.Show(this, "SALVE TUDO ANTES. Estes programas serão fechados À FORÇA, e o que não foi salvo será perdido:\n"
-            + string.Join(", ", apps.Select(i => i.Nome)) + TextoExcecoes(continua) + "\n\nJogo: " + exe + (aberto == null ? "" : " (já está aberto e continua)")
-            + (tela[0] == "" ? "" : "\nResolução: " + tela[0] + " (a sua volta ao encerrar)") + (tela.Contains("cheia") ? "\nTela cheia, se o jogo permitir" : "")
-            + "\n\nAté você clicar em \"Encerrar Modo Turbo\", ficam parados: área de trabalho, barra de tarefas, Windows Update, downloads, pesquisa, impressora e atualizador do Office."
+            + string.Join(", ", apps.Select(i => i.Nome)) + TextoExcecoes(continua) + "\n\nJogo: " + exe + (aberto == null || abrir ? "" : " (já está aberto e continua)")
+            + (tela[0] == "" ? "" : "\nResolução: " + tela[0] + " (a sua volta ao encerrar" + (aberto == null ? "" : "; com o jogo já aberto, ele pode não aceitar") + ")") + (tela.Contains("cheia") ? "\nTela cheia, se o jogo permitir" : "")
+            + "\n\nAté você clicar em \"Encerrar Modo Turbo\", ficam parados: área de trabalho, barra de tarefas, Windows Update, downloads, pesquisa, impressora e atualizadores do Office e dos navegadores."
             + AvisoReabertos
-            + "\n\nTemporários" + (Sistema.TurboAtual ? "" : " e logs") + " serão apagados."
             + "\n\nSe a tela não voltar, reinicie o PC (Ctrl+Alt+Del, botão de energia).\n\nJá salvou tudo?",
             Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return null;
-        return await TentarJogo(() => Sistema.Jogar(exe, apps, aberto));
+        return await TentarJogo(() => Sistema.Jogar(exe, apps, aberto, abrir));
     }
 
     public async Task<string> TentarJogo(Func<string> jogar)
@@ -1034,16 +1173,23 @@ class Janela : Form
             // 1223 = "cancelada pelo usuário": o Windows diz isso também quando o atalho aponta para um jogo que não existe mais.
             var w = x as System.ComponentModel.Win32Exception;
             string motivo = w != null && w.NativeErrorCode == 1223 ? "o pedido de administrador foi recusado ou o atalho do jogo está quebrado." : x.Message;
-            return "O modo jogo não ligou: " + motivo + "\n\nO Modo Turbo continua ligado. Para encerrar, abra \"Jogo e turbo\", desmarque \"Modo jogo\" e clique em \"Encerrar Modo Turbo\".";
+            return "O modo jogo não ligou: " + motivo + "\n\nO Modo Turbo continua ligado. Para encerrar, abra \"Jogo e turbo\", escolha \"Modo turbo\" e clique em \"Encerrar Modo Turbo\".";
         }
         return null; // o resumo aparece ao reativar a área de trabalho, para não cobrir o jogo
     }
 
     void MostrarEnergia()
     {
-        turbo.Text = jogo.Checked ? "Abrir jogo em modo turbo" : Sistema.TurboLigado ? TextoVoltar : "Ligar modo turbo";
+        bool ligado = Sistema.TurboLigado;
+        bool encerrar = ligado && !jogo.Checked;
+        turbo.Tag = encerrar ? Visual.Vermelho : Visual.Azul;
+        turbo.Image = encerrar ? desligar : null;
+        turbo.Text = jogo.Checked ? "Abrir em modo jogo" : ligado ? TextoVoltar : "Ligar modo turbo";
+        estado.Text = ligado ? "● Turbo ligado" : "● Turbo desligado";
+        estado.ForeColor = ligado ? Visual.Verde : Visual.Cinza;
+        observacao.Text = jogo.Checked ? SobreJogo : SobreTurbo;
         energia.Checked = Sistema.DesempenhoMaximoAtivo();
-        Bandeja.Text = Sistema.TurboLigado ? "Otimizador: modo turbo ligado" : "Otimizador";
+        Bandeja.Text = ligado ? "Otimizador: modo turbo ligado" : "Otimizador";
     }
 
     void MostrarMemoria() { memoria.Text = Sistema.Economizando ? "Modo turbo: informações pausadas" : Sistema.Memoria(); }
@@ -1073,9 +1219,9 @@ class Janela : Form
     }
 
     // Quadro de texto embaixo da lista: o resumo, ou a explicação da linha selecionada.
-    void Quadro(Pagina p, string nome, Func<List<Item>, string> resumo, Func<Item, string> explicar)
+    void Quadro(Pagina p, string nome, Func<List<Item>, string> resumo, Func<Item, string> explicar, double altura = 1.5)
     {
-        var texto = new TextBox { Dock = DockStyle.Bottom, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = DeviceDpi * 3 / 2, AccessibleName = nome };
+        var texto = new TextBox { Dock = DockStyle.Bottom, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Height = (int)(DeviceDpi * altura), AccessibleName = nome };
         p.Lista.Parent.Controls.Add(texto);
         p.AoLer = () =>
         {
@@ -1085,11 +1231,70 @@ class Janela : Form
         p.Lista.SelectedIndexChanged += (s, e) => p.AoLer();
     }
 
+    // Ao lado da lista: a tabela de antes e depois e o FPS das partidas.
+    void QuadroResultado(Pagina p)
+    {
+        var pagina = p.Lista.Parent;
+        var lado = new Panel { Dock = DockStyle.Right, BackColor = Visual.Fundo, Padding = new Padding(14, 10, 14, 10), AccessibleName = "Resultado" };
+        var pequena = new Font(Font.FontFamily, 9);
+        Func<string, Label> titulo = t => new Label { Text = t, Dock = DockStyle.Top, Height = DeviceDpi / 4, Font = new Font(Font, FontStyle.Bold), ForeColor = Visual.Texto };
+        var quando = new Label { Dock = DockStyle.Top, Height = DeviceDpi / 2, Font = pequena, ForeColor = Visual.Cinza };
+        var tabela = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 4, Font = pequena, Padding = new Padding(0, 0, 0, 10), AccessibleName = "Antes e depois" };
+        tabela.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int i = 0; i < 3; i++) tabela.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var fps = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Visual.Fundo, ForeColor = Visual.Texto, Font = pequena, AccessibleName = "FPS das partidas" };
+        lado.Controls.AddRange(new Control[] { fps, titulo("FPS nas suas partidas"), tabela, quando, titulo("Antes e depois do turbo") }); // o último fica em cima
+        Visual.Contorno(lado);
+        pagina.Controls.Add(lado);
+        pagina.Controls.SetChildIndex(lado, pagina.Controls.IndexOf(p.Rodape) + 1);
+        var folga = new Panel { Dock = DockStyle.Right, Width = DeviceDpi / 8 };
+        pagina.Controls.Add(folga);
+        pagina.Controls.SetChildIndex(folga, pagina.Controls.IndexOf(lado));
+        Action medir = () => lado.Width = Math.Min(DeviceDpi * 17 / 4, pagina.Width * 3 / 8);
+        pagina.Resize += (s, e) => medir();
+        medir();
+        // A barra de rolagem só aparece quando falta espaço.
+        Action rolagem = () =>
+        {
+            var barra = TextRenderer.MeasureText(fps.Text, fps.Font, new Size(Math.Max(1, fps.Width - 8), 0), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl).Height > fps.Height ? ScrollBars.Vertical : ScrollBars.None;
+            if (fps.ScrollBars != barra) fps.ScrollBars = barra;
+        };
+        fps.SizeChanged += (s, e) => rolagem();
+        string mostrado = null;
+        p.AoLer = () =>
+        {
+            string novo = Sistema.ResumoResultado(), texto = Sistema.TextoFps(), data;
+            if (fps.Text != texto) { fps.Text = texto; rolagem(); }
+            if (novo == mostrado) return;
+            mostrado = novo;
+            var medidas = Sistema.Medidas(out data);
+            quando.Text = medidas.Count == 0 ? "Ligue o turbo: o PC é medido antes e depois, e a diferença aparece aqui." : "Medido em " + data;
+            quando.Height = medidas.Count == 0 ? DeviceDpi / 2 : DeviceDpi / 4;
+            tabela.SuspendLayout();
+            foreach (var velho in tabela.Controls.Cast<Control>().ToList()) velho.Dispose();
+            int linha = 0;
+            Action<string, int, Color> celula = (t, coluna, cor) => tabela.Controls.Add(new Label { Text = t, AutoSize = true, ForeColor = cor, Anchor = coluna == 0 ? AnchorStyles.Left : AnchorStyles.Right, Margin = new Padding(0, 4, coluna == 3 ? 0 : 10, 4) }, coluna, linha);
+            if (medidas.Count > 0) { celula("Antes", 1, Visual.Cinza); celula("Depois", 2, Visual.Cinza); }
+            foreach (var m in medidas)
+            {
+                linha++;
+                var cor = m.Ganho > 0 ? Visual.Verde : m.Ganho < 0 ? Visual.Vermelho : Visual.Cinza;
+                celula(m.Nome, 0, Visual.Texto);
+                celula(m.Antes, 1, Visual.Cinza);
+                celula(m.Depois, 2, cor);
+                celula(m.Mudanca, 3, cor);
+            }
+            tabela.ResumeLayout();
+        };
+    }
+
     // O que você marca fica salvo e já vem marcado da próxima vez.
     static void Lembrar(Pagina p, string arquivo)
     {
+        var antes = p.AoLer; // o quadro da tela, se houver
         p.AoLer = () =>
         {
+            if (antes != null) antes();
             var nomes = Sistema.LerLinhas(arquivo);
             foreach (ListViewItem l in p.Lista.Items) if (!l.Checked && nomes.Contains(l.Text)) l.Checked = true;
         };
@@ -1106,8 +1311,10 @@ class Janela : Form
     {
         var lista = new ListaSuave { Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, ShowItemToolTips = true, BorderStyle = BorderStyle.None, AccessibleName = titulo };
         for (int i = 0; i < colunas.Length; i++) lista.Columns.Add(colunas[i], (int)(DeviceDpi * (i == 0 ? 3.1 : i == 1 ? 1.1 : 3.4)));
-        Action ajustar = () => lista.Columns[colunas.Length - 1].Width = Math.Max(DeviceDpi, lista.ClientSize.Width - lista.Columns.Cast<ColumnHeader>().Take(colunas.Length - 1).Sum(c => c.Width)); // a última coluna ocupa o que sobra
-        lista.Resize += (s, e) => ajustar();
+        Action ajustar = () => lista.Columns[colunas.Length - 1].Width = Math.Max(DeviceDpi, lista.Width - SystemInformation.VerticalScrollBarWidth - lista.Columns.Cast<ColumnHeader>().Take(colunas.Length - 1).Sum(c => c.Width)); // a última coluna ocupa o que sobra, já com lugar para a barra de rolagem
+        // Ao diminuir, o Windows às vezes deixa uma barra horizontal que já não serve; mexer na coluna depois disso o faz recalcular.
+        Action conferir = () => { if (lista.IsDisposed || !lista.BarraSobrando) return; lista.Columns[colunas.Length - 1].Width--; ajustar(); };
+        lista.Resize += (s, e) => { ajustar(); if (lista.IsHandleCreated) lista.BeginInvoke(conferir); };
         var rodape = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(0, 4, 0, 4) };
         var p = new Pagina { Lista = lista, Rodape = rodape };
         var pagina = new TabPage(titulo) { Tag = p, BackColor = Color.White };
@@ -1213,7 +1420,14 @@ class Janela : Form
 }
 
 // Desenha fora da tela e mostra pronto: a linha que muda não pisca.
-class ListaSuave : ListView { public ListaSuave() { DoubleBuffered = true; } }
+class ListaSuave : ListView
+{
+    [DllImport("user32.dll")]
+    static extern int GetWindowLongW(IntPtr janela, int campo);
+    public ListaSuave() { DoubleBuffered = true; }
+    // Barra horizontal na tela com todas as colunas cabendo.
+    public bool BarraSobrando { get { return (GetWindowLongW(Handle, -16) & 0x100000) != 0 && Columns.Cast<ColumnHeader>().Sum(c => c.Width) <= ClientSize.Width; } }
+}
 
 class Pagina
 {
@@ -1256,6 +1470,7 @@ static class Programa
         if (args.Length == 2 && args[0] == "--lancar-vigia") { Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--vigia " + args[1]) { UseShellExecute = false }); return; }
         if (args.Length == 2 && args[0] == "--vigia") { Sistema.Vigia(int.Parse(args[1])); return; }
         if (args.Length == 2 && args[0] == "--servicos") { Sistema.GuardarServicos(args[1]); return; }
+        if (args.Length == 1 && args[0] == "--simular") { Environment.ExitCode = Sistema.ServirSimulacao(); return; }
         if (args.Length == 2 && args[0] == "--fps") { Environment.ExitCode = Sistema.ServirFps(int.Parse(args[1])); return; }
         if (args.Length == 4 && args[0] == "--temperatura") { Environment.ExitCode = Sistema.ServirTemperatura(int.Parse(args[1]), args[2], args[3]); return; }
         SetProcessDPIAware();
@@ -1269,7 +1484,7 @@ static class Programa
         }
         if (Sistema.SoltarDeOutro()) return;
         bool unica;
-        using (new Mutex(true, "Local\\OtimizadorJanela", out unica))
+        using (new Mutex(true, Sistema.NomeJanela, out unica))
         {
             if (unica) { Application.Run(new Janela()); return; }
             // Já aberto: pede para a janela que existe aparecer, mesmo escondida perto do relógio.

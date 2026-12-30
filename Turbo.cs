@@ -19,16 +19,31 @@ static partial class Sistema
         return Path.Combine(Pasta, arquivo);
     }
 
-    public static string[] LerLinhas(string arquivo) { return File.Exists(Dados(arquivo)) ? File.ReadAllLines(Dados(arquivo)) : new string[0]; }
-    public static void SalvarLinhas(string arquivo, IEnumerable<string> linhas) { var l = linhas.ToArray(); Insistir(() => File.WriteAllLines(Dados(arquivo), l)); }
+    // Depois de uma queda de energia, o Windows pode deixar um arquivo só com zeros: essas linhas não valem.
+    public static string[] LerLinhas(string arquivo) { var l = new string[0]; Insistir(() => { if (File.Exists(Dados(arquivo))) l = File.ReadAllLines(Dados(arquivo)); }); return l.Where(x => x.IndexOf('\0') < 0).ToArray(); }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileExW(string de, string para, int opcoes);
+
+    // Grava ao lado e troca de uma vez: se a energia cair no meio, fica o arquivo antigo inteiro, nunca um pela metade.
+    public static void SalvarLinhas(string arquivo, IEnumerable<string> linhas)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(string.Concat(linhas.Select(l => l + Environment.NewLine)));
+        string destino = Dados(arquivo), novo = destino + ".novo";
+        Insistir(() =>
+        {
+            using (var f = new FileStream(novo, FileMode.Create, FileAccess.Write, FileShare.None)) { f.Write(bytes, 0, bytes.Length); f.Flush(true); } // no disco antes da troca
+            if (!MoveFileExW(novo, destino, 9)) throw new IOException("Não consegui gravar " + destino + "."); // 1 = por cima do antigo; 8 = só volta com a troca no disco
+        });
+    }
     static void Apagar(string arquivo) { Insistir(() => File.Delete(Dados(arquivo))); }
 
-    // O antivírus ou a guarda dos serviços podem estar lendo o arquivo neste instante.
+    // O antivírus, a guarda dos serviços ou outra parte do programa podem estar com o arquivo aberto neste instante.
     static void Insistir(Action acao)
     {
         for (int i = 0; ; i++)
             try { acao(); return; }
-            catch (IOException) { if (i == 20) throw; Thread.Sleep(100); }
+            catch (Exception e) { if (i == 20 || !(e is IOException || e is UnauthorizedAccessException)) throw; Thread.Sleep(100); } // "acesso negado" também é a resposta para um arquivo sendo trocado agora
     }
 
     // ---------- Exceções do turbo ----------
@@ -82,9 +97,11 @@ static partial class Sistema
 
     public static bool Conexao(string nome) { return Regex.IsMatch(nome, Conexoes, RegexOptions.IgnoreCase); }
 
-    // Também nunca são fechados sozinhos: touchpad e mesa digitalizadora, leitor de tela, controle de jogo, teclas do notebook e antivírus.
+    // Também nunca são fechados sozinhos: touchpad e mesa digitalizadora, leitor de tela, controle de jogo, teclas do notebook, antivírus
+    // e acesso remoto, que pode ser o único jeito de quem está longe mexer no PC.
     const string Apoio = @"^SynTP|^ETD|^Elan|^Apoint|touchpad|trackpad|^Wacom|^WTablet|^Pen_Tablet|^nvda(_|$)|^jfw$|hotkey|^DS4Windows|^BetterJoy|^reWASD|^JoyToKey"
-        + @"|antivirus|^avast|^avg(ui|svc|tray)|kaspersky|^avp(ui)?$|bitdefender|^bdagent|^egui|^ekrn|^norton|^mcafee|^mcuicnt|sophos|^Sentinel(Agent|UI)|^CSFalcon|malwarebytes|^mbam|^avira|^PccNT";
+        + @"|antivirus|^avast|^avg(ui|svc|tray)|kaspersky|^avp(ui)?$|bitdefender|^bdagent|^egui|^ekrn|^norton|^mcafee|^mcuicnt|sophos|^Sentinel(Agent|UI)|^CSFalcon|malwarebytes|^mbam|^avira|^PccNT"
+        + @"|^AnyDesk|^TeamViewer|^UltraViewer|^RustDesk|^parsecd|^sunshine$";
 
     public static bool Essencial(string nome) { return Conexao(nome) || Regex.IsMatch(nome, Apoio, RegexOptions.IgnoreCase); }
 
@@ -213,7 +230,8 @@ function ExcluirPontos($numeros){
     // De fora de propósito: segurança, rede, Wi-Fi, Bluetooth, USB, áudio, backup, acesso remoto e SysMain (cuida da compressão de memória).
     public static readonly string[] Dispensaveis = {
         "WSearch", "DiagTrack", "Spooler", "MapsBroker", "PcaSvc", "TrkWks", "InventorySvc", "whesvc", "WSAIFabricSvc", "WerSvc",
-        "SensorService", "RetailDemo", "Fax", "FileSyncHelper", "DbxSvc", "GigabyteUpdateService"
+        "SensorService", "RetailDemo", "Fax", "FileSyncHelper", "DbxSvc", "GigabyteUpdateService",
+        "DPS", "WdiServiceHost", "WdiSystemHost" // diagnóstico: sem eles, só o solucionador de problemas para
     };
 
     // Só no modo jogo: atualizações e downloads, que usariam internet e disco durante a partida. O Windows pode religar algum sozinho.
@@ -228,8 +246,7 @@ function ExcluirPontos($numeros){
     {
         // Quem depende de um serviço parado para junto; entra na lista para também ser reativado.
         var excecoes = LerLinhas("excecoes.txt");
-        // Com bateria pode ser tablet ou 2 em 1, em que os sensores giram a tela.
-        bool bateria = (System.Windows.Forms.SystemInformation.PowerStatus.BatteryChargeStatus & System.Windows.Forms.BatteryChargeStatus.NoSystemBattery) == 0;
+        bool bateria = TemBateria; // pode ser tablet ou 2 em 1, em que os sensores giram a tela
         var parar = Dispensaveis.Concat(jogo ? DispensaveisJogo : new string[0]).Where(s => !(s == "SensorService" && bateria) && !(s == "DbxSvc" && excecoes.Contains("Dropbox")) && !(s == "FileSyncHelper" && excecoes.Contains("OneDrive"))
             && !(s == "ClickToRunSvc" && excecoes.Any(e => Regex.IsMatch(e, "^(EXCEL|WINWORD|POWERPNT|OUTLOOK|ONENOTE|MSACCESS)$", RegexOptions.IgnoreCase))));
         return Servicos(parar, ServiceControllerStatus.Running)
@@ -244,25 +261,61 @@ function ExcluirPontos($numeros){
 
     // No turbo e no modo jogo as telas param de se atualizar, para sobrar processador e memória.
     public static bool Economizando { get { return TurboLigado || ModoJogo; } }
-    public static bool TurboLigado { get { return File.Exists(Dados("turbo.txt")); } }
+    static bool MarcaTurbo { get { return File.Exists(Dados("turbo.txt")); } }
 
     [DllImport("kernel32.dll")]
     static extern ulong GetTickCount64();
 
-    // Ligado e sem reinício depois: ao reiniciar o PC, os serviços parados voltam sozinhos e precisam ser parados de novo.
-    public static bool TurboAtual { get { return TurboLigado && File.GetLastWriteTime(Dados("turbo.txt")) > DateTime.Now.AddMilliseconds(-(double)GetTickCount64()); } }
+    [DllImport("wtsapi32.dll")]
+    static extern bool WTSQuerySessionInformationW(IntPtr servidor, int sessao, int classe, out IntPtr dados, out int bytes);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr dados);
+
+    // Quando você entrou no Windows. Cada vez que o PC é ligado, começa de novo.
+    public static readonly DateTime EntrouEm = LerEntrada();
+    static DateTime LerEntrada()
+    {
+        IntPtr p;
+        int bytes;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 24, out p, out bytes)) return DateTime.MinValue; // 24 = WTSSessionInfo
+        try { return bytes >= 208 && Marshal.ReadInt64(p, 200) > 0 ? DateTime.FromFileTime(Marshal.ReadInt64(p, 200)) : DateTime.MinValue; }
+        finally { WTSFreeMemory(p); }
+    }
+
+    // Desde a última vez que o Windows começou do zero. Com a Inicialização Rápida, desligar e ligar o PC não zera esta conta nem religa os serviços; só "Reiniciar".
+    public static TimeSpan SemReiniciar { get { return TimeSpan.FromMilliseconds(GetTickCount64()); } }
+    static bool SemReinicio { get { return File.GetLastWriteTime(Dados("turbo.txt")) > DateTime.Now - SemReiniciar; } }
+
+    // Desligar o PC ou sair do Windows encerra o turbo, mesmo que o arquivo tenha ficado.
+    public static bool TurboLigado { get { return MarcaTurbo && SemReinicio && File.GetLastWriteTime(Dados("turbo.txt")) > EntrouEm; } }
+    public static bool SobrouTurbo { get { return MarcaTurbo && !TurboLigado; } }
+
+    // O turbo já acabou quando o PC foi desligado: devolve a energia e as animações e, se você quiser, religa os serviços que ficaram parados.
+    public static string ArrumarSobra(bool religar)
+    {
+        var parados = ParadosPeloTurbo();
+        DesligarTurbo(religar);
+        return !religar || parados.Count == 0 ? "" : Servicos(parados, ServiceControllerStatus.Stopped).Count == 0 ? "Serviços religados." : "Algum serviço não voltou agora. Ele volta quando você usar \"Reiniciar\" no Windows.";
+    }
+
+    // Serviços que o turbo parou e ainda não voltaram, menos os que você desativou de vez.
+    // Depois de reiniciar do zero, parado é o estado normal de alguns, e religar só pediria administrador à toa.
+    public static List<string> ParadosPeloTurbo()
+    {
+        return SemReinicio ? Servicos(LerLinhas("turbo.txt").Skip(2), ServiceControllerStatus.Stopped).Where(s => s.StartType != ServiceStartMode.Disabled).Select(s => s.ServiceName).ToList() : new List<string>();
+    }
 
     // Pode ser chamado com o turbo já ligado; o estado original guardado na primeira vez é mantido.
+    // "forcar": modo jogo. Apagar temporários e esvaziar a RAM ficaram de fora: não aumentam o FPS, e esvaziar a RAM causa travadas logo depois.
     public static string LigarTurbo(List<Item> apps, bool forcar = false, params string[] jogos)
     {
-        bool primeira = !TurboAtual;
+        bool primeira = !TurboLigado;
         if (primeira) Apagar(Fechados);
         // Com o turbo já ligado, o modo jogo ainda para os serviços dele e os que o Windows religou.
         var servicos = primeira || forcar ? ServicosTurbo(forcar) : new List<string>();
         bool parar = primeira || servicos.Count > 0;
         var animacoes = Animacoes();
         var avisos = new List<string>();
-        long livre = EspacoLivre();
 
         if (parar)
         {
@@ -275,13 +328,14 @@ function ExcluirPontos($numeros){
             Executar("powercfg.exe", "/getactivescheme", out esquema);
             var original = salvo.Length >= 2 ? salvo : new[] { Regex.Match(esquema, "[0-9a-fA-F-]{36}").Value, animacoes.Status };
             SalvarLinhas("turbo.txt", original.Concat(servicos.Except(original)));
-            try { if (primeira || !GuardaAtiva) ExecutarAdmin(servicos.Select(s => "Stop-Service " + Aspas(s) + " -Force -NoWait -ErrorAction SilentlyContinue").Concat(primeira ? new[] { TempWindows(), LogsWindows() } : new string[0]).Concat(new[] { AbrirGuarda() }).ToList()); }
+            try { if (primeira || !GuardaAtiva) ExecutarAdmin(servicos.Select(s => "Stop-Service " + Aspas(s) + " -Force -NoWait -ErrorAction SilentlyContinue").Concat(new[] { AbrirGuarda() }).ToList()); }
             catch (System.ComponentModel.Win32Exception)
             {
-                if (salvo.Length >= 2) File.SetLastWriteTime(arquivo, data); else File.Delete(arquivo);
+                // Volta também o conteúdo: a guarda pararia os serviços que você acabou de recusar.
+                if (salvo.Length >= 2) { SalvarLinhas("turbo.txt", salvo); File.SetLastWriteTime(arquivo, data); } else Apagar("turbo.txt");
                 throw;
             }
-            catch (Exception) { avisos.Add("O Windows recusou parte da limpeza ou da parada de serviços."); }
+            catch (Exception) { avisos.Add("O Windows recusou parar algum serviço."); }
         }
 
         try { LigarDesempenhoMaximo(); } catch (Exception e) { avisos.Add(e.Message); }
@@ -290,44 +344,56 @@ function ExcluirPontos($numeros){
         // O que ficou com janela está perguntando se deve salvar: você decidiu manter, então não insiste.
         LembrarFechados(apps.Select(i => i.Nome).Where(n => !Processos(n).Any(p => p.MainWindowHandle != IntPtr.Zero)));
 
-        // Depois de fechar os programas, para pegar o que eles seguravam; arquivo ainda aberto fica.
-        string saida;
-        try { PowerShell(Funcoes + TempUsuario(), out saida); } catch (Exception e) { avisos.Add("Temporários: " + e.Message); }
-        LimparRam(jogos);
-
         for (int i = 0; i < 20 && Servicos(servicos, ServiceControllerStatus.Stopped).Count < servicos.Count; i++) Thread.Sleep(250);
-        avisos.Insert(0, "Modo turbo ligado." + (parar ? " Serviços parados: " + Servicos(servicos, ServiceControllerStatus.Stopped).Count + " de " + servicos.Count + "." : "") + "\nTemporários" + (primeira ? " e logs" : "") + " apagados: " + (Math.Max(0, EspacoLivre() - livre) >> 20) + " MB.\n" + Memoria());
+        avisos.Insert(0, "Modo turbo ligado." + (parar ? " Serviços parados: " + Servicos(servicos, ServiceControllerStatus.Stopped).Count + " de " + servicos.Count + "." : ""));
         return string.Join("\n", avisos);
     }
 
-    public static string DesligarTurbo()
+    public static string DesligarTurbo() { return DesligarTurbo(true); }
+    static string DesligarTurbo(bool religar)
     {
         var linhas = LerLinhas("turbo.txt");
         var avisos = new List<string>();
-        // Depois de reiniciar o PC, os serviços já voltaram; parado é o estado normal de alguns, e religar só pediria administrador à toa.
-        var servicos = TurboAtual ? linhas.Skip(2).ToList() : new List<string>();
-        // Não religa o que você desativou de vez enquanto o turbo estava ligado.
-        Func<List<string>> parados = () => Servicos(servicos, ServiceControllerStatus.Stopped).Where(s => s.StartType != ServiceStartMode.Disabled).Select(s => s.ServiceName).ToList();
-        if (servicos.Count > 0 && GuardaAtiva)
-        {
-            // A guarda já tem permissão: sem o arquivo, ela religa tudo e sai.
-            Apagar("turbo.txt");
-            for (int i = 0; i < 120 && GuardaAtiva; i++) Thread.Sleep(250);
-            if (parados().Count > 0) avisos.Add("Algum serviço não voltou agora; ele volta ao reiniciar o PC.");
-        }
-        else
+        var servicos = religar ? ParadosPeloTurbo() : new List<string>();
+        bool guarda = servicos.Count > 0 && GuardaAtiva;
+        if (!guarda)
         {
             // Recusar o administrador cancela; qualquer outra falha vira aviso, senão o turbo nunca mais desligaria.
-            try { ExecutarAdmin(parados().Select(s => "Start-Service " + Aspas(s)).ToList()); }
+            try { ExecutarAdmin(servicos.Select(s => "Start-Service " + Aspas(s)).ToList()); }
             catch (System.ComponentModel.Win32Exception) { throw; }
             catch (Exception) { avisos.Add("Algum serviço não voltou agora; ele volta ao reiniciar o PC."); }
         }
-        try { if (linhas.Length > 0 && linhas[0] != "") DefinirEnergia(linhas[0]); } catch (Exception e) { avisos.Add(e.Message); }
+        // O arquivo só sai depois do que depende dele: se o programa cair no meio, dá para encerrar de novo.
+        Guid plano;
+        try { if (linhas.Length > 0 && Guid.TryParse(linhas[0], out plano)) DefinirEnergia(linhas[0]); } catch (Exception e) { avisos.Add(e.Message); }
         if (linhas.Length > 1 && linhas[1] == "Ativo") Animacoes().Direto(true);
+        RestaurarPrioridades();
         Apagar("turbo.txt");
         Apagar(Fechados);
+        if (guarda)
+        {
+            // Ela já tem permissão: sem o arquivo, religa tudo e sai.
+            for (int i = 0; i < 120 && GuardaAtiva; i++) Thread.Sleep(250);
+            if (Servicos(servicos, ServiceControllerStatus.Stopped).Count > 0) avisos.Add("Algum serviço não voltou agora; ele volta ao reiniciar o PC.");
+        }
         avisos.Insert(0, "Modo Turbo encerrado. " + (avisos.Count == 0 ? "Serviços, energia e animações voltaram ao que eram. " : "") + "Abra seus programas quando precisar.");
         return string.Join("\n", avisos);
+    }
+
+    [DllImport("powrprof.dll")]
+    static extern int PowerSetActiveScheme(IntPtr raiz, ref Guid plano);
+
+    static void DevolverEnergia(string[] linhas) { Guid plano; if (linhas.Length > 0 && Guid.TryParse(linhas[0], out plano)) PowerSetActiveScheme(IntPtr.Zero, ref plano); }
+
+    // O PC está desligando com o turbo ligado: energia e animações já ficam como eram, sem esperar o programa ser aberto de novo.
+    // Direto no Windows, porque nesta hora ele não deixa mais abrir o powercfg. Os serviços ficam com a guarda.
+    public static void DevolverAoDesligar()
+    {
+        var linhas = LerLinhas("turbo.txt");
+        if (linhas.Length < 2) return;
+        DevolverEnergia(linhas);
+        if (linhas[1] == "Ativo") Animacoes().Direto(true);
+        SalvarLinhas("turbo.txt", new[] { "", "Desativado" }.Concat(linhas.Skip(2))); // já voltaram: da próxima vez, só os serviços interessam
     }
 
     // ---------- O que tenta voltar ----------
@@ -343,18 +409,21 @@ function ExcluirPontos($numeros){
     static HashSet<string> NomesDosJogos()
     {
         var nomes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string arquivo in Jogos())
+        foreach (string arquivo in Jogos()) nomes.UnionWith(NomesDoJogo(arquivo));
+        return nomes;
+    }
+
+    static HashSet<string> NomesDoJogo(string arquivo)
+    {
+        var nomes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFileNameWithoutExtension(arquivo) };
+        if (!arquivo.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || !File.Exists(arquivo)) return nomes;
+        try
         {
-            nomes.Add(Path.GetFileNameWithoutExtension(arquivo));
-            if (!arquivo.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) || !File.Exists(arquivo)) continue;
-            try
-            {
-                var atalho = LerAtalho(arquivo);
-                nomes.Add(Path.GetFileNameWithoutExtension(atalho[0]));
-                foreach (Match m in Regex.Matches(atalho[1], @"([^\\/""=\s]+)\.exe", RegexOptions.IgnoreCase)) nomes.Add(m.Groups[1].Value);
-            }
-            catch (Exception) { } // atalho estragado
+            var atalho = LerAtalho(arquivo);
+            nomes.Add(Path.GetFileNameWithoutExtension(atalho[0]));
+            foreach (Match m in Regex.Matches(atalho[1], @"([^\\/""=\s]+)\.exe", RegexOptions.IgnoreCase)) nomes.Add(m.Groups[1].Value);
         }
+        catch (Exception) { } // atalho estragado
         return nomes;
     }
 
@@ -428,7 +497,7 @@ function ExcluirPontos($numeros){
     // Fora da tela, para não travar a janela enquanto um programa fecha.
     public static void VigiarReabertos()
     {
-        if (!TurboAtual || (DateTime.Now - vigiadoEm).TotalSeconds < 10 || Interlocked.Exchange(ref vigiando, 1) == 1) return;
+        if (!TurboLigado || (DateTime.Now - vigiadoEm).TotalSeconds < 10 || Interlocked.Exchange(ref vigiando, 1) == 1) return;
         vigiadoEm = DateTime.Now;
         ThreadPool.QueueUserWorkItem(x => { try { FecharReabertos(); } catch (Exception) { } finally { vigiando = 0; } }); // tenta de novo na próxima volta
     }
@@ -449,7 +518,11 @@ function ExcluirPontos($numeros){
     }
 
     // Aberta junto com a única permissão pedida ao ligar o turbo. A pasta vai junto porque o administrador pode ser outra conta.
-    static string AbrirGuarda() { return "Start-Process -WindowStyle Hidden -FilePath " + Aspas(System.Windows.Forms.Application.ExecutablePath) + " -ArgumentList " + Aspas("--servicos \"" + Pasta + "\""); }
+    static string AbrirGuarda()
+    {
+        PrepararFps(); // criada antes por quem não é administrador; criada pela guarda, o Otimizador não poderia ler
+        return "Start-Process -WindowStyle Hidden -FilePath " + Aspas(System.Windows.Forms.Application.ExecutablePath) + " -ArgumentList " + Aspas("--servicos \"" + Pasta + "\"");
+    }
 
     // Roda como administrador e o arquivo é do usuário: só aceita os serviços da lista fixa e os que dependem deles.
     public static List<string> Permitidos(IEnumerable<string> nomes)
@@ -457,6 +530,16 @@ function ExcluirPontos($numeros){
         var fixos = Dispensaveis.Concat(DispensaveisJogo).ToList();
         var todos = ServiceController.GetServices().Where(s => fixos.Contains(s.ServiceName, StringComparer.OrdinalIgnoreCase)).SelectMany(s => s.DependentServices.Select(d => d.ServiceName)).Concat(fixos).ToList();
         return nomes.Where(n => todos.Contains(n, StringComparer.OrdinalIgnoreCase)).ToList();
+    }
+
+    // Atualizadores do Edge, Chrome e Brave: acordam por tarefa agendada e baixariam arquivos no meio da partida.
+    // Só são encerrados; a tarefa continua ligada e tenta de novo mais tarde, então nada fica desativado se a energia cair.
+    public static bool Atualizador(string caminho) { return Regex.IsMatch(caminho, @"\\(Microsoft\\EdgeUpdate|BraveSoftware\\Update|Google\\(GoogleUpdater|Update))\\(.+\\)?(MicrosoftEdgeUpdate|BraveUpdate|GoogleUpdate|updater)\.exe$", RegexOptions.IgnoreCase); }
+
+    static void PararAtualizadores()
+    {
+        foreach (var e in FotoProcessos().Where(e => Regex.IsMatch(e.Exe, "updat", RegexOptions.IgnoreCase) && Atualizador(CaminhoAberto(e.Id))))
+            try { using (var p = Process.GetProcessById(e.Id)) p.Kill(); } catch (Exception) { } // já saiu
     }
 
     // Para de novo o que o Windows religar. Ao encerrar o turbo, religa tudo e sai.
@@ -468,9 +551,15 @@ function ExcluirPontos($numeros){
             if (!unico) return;
             Pasta = pasta;
             Enxugar();
+            // Ao sair do Windows, religa antes de fechar: com a Inicialização Rápida, os serviços continuariam parados no dia seguinte.
+            bool saindo = false, mediu = false;
+            var fim = new ManualResetEvent(false);
+            // A energia também, para o caso de o Otimizador ter sido fechado com o turbo ligado.
+            Microsoft.Win32.SessionEndingEventHandler aoSair = (s, e) => { saindo = true; try { DevolverEnergia(LerLinhas("turbo.txt")); } catch (Exception) { } fim.WaitOne(4000); };
+            System.Threading.Tasks.Task.Run(() => Microsoft.Win32.SystemEvents.SessionEnding += aoSair).Wait(); // fora desta linha, que não recebe mensagens do Windows
             var nomes = new List<string>();
             var lida = DateTime.MinValue;
-            for (int i = 0; TurboLigado; i++)
+            for (int i = 0; MarcaTurbo && !saindo; i++)
             {
                 try
                 {
@@ -480,13 +569,18 @@ function ExcluirPontos($numeros){
                         var linhas = LerLinhas("turbo.txt");
                         if (linhas.Length >= 2) { nomes = Permitidos(linhas.Skip(2)); lida = data; }
                         foreach (var s in Servicos(nomes, ServiceControllerStatus.Running)) try { s.Stop(); } catch (Exception) { } // recusou: tenta na próxima
+                        if (ModoJogo) PararAtualizadores();
                     }
                 }
                 catch (Exception) { } // arquivo sendo gravado agora
+                // O medidor de FPS precisa de administrador, que a guarda já tem. Uma vez por turbo: se for desligado em "Monitoramento", continua desligado.
+                if (!mediu && ModoJogo) { mediu = true; try { if (!FpsAtivo) AbrirMedidor(); } catch (Exception) { } }
                 Thread.Sleep(1000);
             }
             foreach (var s in Servicos(nomes, ServiceControllerStatus.StopPending)) try { s.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(5)); } catch (Exception) { }
             foreach (var s in Servicos(nomes, ServiceControllerStatus.Stopped).Where(s => s.StartType != ServiceStartMode.Disabled)) try { s.Start(); } catch (Exception) { } // o Otimizador confere e avisa
+            fim.Set();
+            Microsoft.Win32.SystemEvents.SessionEnding -= aoSair;
         }
     }
 }

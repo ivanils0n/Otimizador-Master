@@ -18,7 +18,7 @@ static partial class Sistema
     const string Interpretes = @"\\(cmd|powershell|pwsh|wscript|cscript|mshta)\.exe$";
     const string Aprovados = Base + @"\Explorer\StartupApproved\";
 
-    const string PrefixoServico = "Serviço|";
+    const string PrefixoServico = "Serviço|", AppDaLoja = "App da Loja";
 
     class Partida { public Item Item; public string Arquivo, Parametros, Alvo; public bool Janela, Servico; }
 
@@ -53,7 +53,6 @@ static partial class Sistema
         return a;
     }
 
-    // Programa e parâmetros de uma linha de comando, com ou sem aspas.
     // Programa e parâmetros de um .lnk.
     static string[] LerAtalho(string arquivo)
     {
@@ -61,6 +60,7 @@ static partial class Sistema
         return new string[] { atalho.TargetPath, atalho.Arguments };
     }
 
+    // Programa e parâmetros de uma linha de comando, com ou sem aspas.
     public static string[] SepararLinha(string linha)
     {
         var m = Regex.Match(linha ?? "", "^\\s*(?:\"([^\"]+)\"|(.+?" + Extensoes + ")(?=[\\s,]|$)|(\\S+))\\s*(.*)$", RegexOptions.IgnoreCase | RegexOptions.Singleline);
@@ -283,6 +283,7 @@ static partial class Sistema
             {
                 string n = nome, comando;
                 int inicio;
+                bool atrasado; // "Automático (Atraso na Inicialização)": sem isto, religar deixaria o PC mais lento ao ligar
                 using (var k = AbrirServico(raiz, nome))
                 {
                     if (k == null) continue;
@@ -290,6 +291,7 @@ static partial class Sistema
                     comando = Convert.ToString(k.GetValue("ImagePath"));
                     if (!(s is int) || !(tipo is int) || (int)tipo < 16 || comando == "") continue; // menor que 16 = driver
                     inicio = (int)s;
+                    atrasado = 1.Equals(k.GetValue("DelayedAutostart"));
                     try
                     {
                         using (var p = k.OpenSubKey("Parameters")) // serviço que mora dentro do svchost
@@ -305,7 +307,7 @@ static partial class Sistema
                 var i = new Item
                 {
                     Nome = nome, Detalhe = "Serviço, ao ligar o PC", Chave = PrefixoServico + nome, Status = inicio == 2 ? "Ativo" : "Desativado",
-                    Ligar = sc + "auto" + falhou, Desligar = sc + "disabled" + falhou, Remover = "sc.exe delete " + Aspas(nome) + falhou,
+                    Ligar = sc + (atrasado ? "delayed-auto" : "auto") + falhou, Desligar = sc + "disabled" + falhou, Remover = "sc.exe delete " + Aspas(nome) + falhou,
                     Copiar = () => { string s; if (Executar("reg.exe", "export \"HKLM\\" + servicos + "\\" + n + "\" \"" + Copia(n, ".reg") + "\" /y", out s) != 0) throw new Exception("não consegui guardar a cópia."); }
                 };
                 var c = SepararLinha(comando);
@@ -329,6 +331,26 @@ static partial class Sistema
         }
         catch (Exception) { } // em alguns PCs só o administrador lê
         foreach (var e in eventos) yield return e;
+    }
+
+    // Apps da Loja que abrem ao entrar. State 2 = ativo, 1 = desativado pelo usuário; os demais são definidos pelo app ou por política.
+    static IEnumerable<Item> PartidasLoja()
+    {
+        using (var loja = Registry.CurrentUser.OpenSubKey(Loja))
+            foreach (var app in loja == null ? new string[0] : loja.GetSubKeyNames())
+                using (var k = loja.OpenSubKey(app))
+                    foreach (var tarefa in k == null ? new string[0] : k.GetSubKeyNames()) // desinstalado durante a leitura
+                    {
+                        string chave = Loja + "\\" + app + "\\" + tarefa;
+                        object estado = Ler(chave, "State");
+                        if (1.Equals(estado) || 2.Equals(estado)) yield return ItemLoja(app.Split('_')[0], chave, (int)estado);
+                    }
+    }
+
+    public static Item ItemLoja(string nome, string chave, int estado)
+    {
+        return new Item { Nome = nome, Status = estado == 2 ? "Ativo" : "Desativado", Aviso = Normal, Detalhe = "Ao entrar", Extra = AppDaLoja, Chave = chave,
+            Direto = ligar => Gravar(chave, "State", ligar ? 2 : 1, RegistryValueKind.DWord), Exame = nome + ": " + Normal + "\r\nApp da Loja que abre quando você entra no Windows.\r\nLocal: " + chave };
     }
 
     static Partida Rara(string nome, string comando, string trava)
@@ -377,7 +399,7 @@ static partial class Sistema
         {
             bool existe = File.Exists(p.Alvo), ferramenta = DoWindows(p.Arquivo);
             string[] a;
-            if (existe && daLoja(p.Alvo)) a = new[] { "Valid", "App da Loja" };
+            if (existe && daLoja(p.Alvo)) a = new[] { "Valid", AppDaLoja };
             else if (!existe || !assinaturas.TryGetValue(ChaveArquivo(p.Alvo), out a)) a = new[] { "", "" }; // sumiu ou foi trocado agora: a próxima leitura acerta
             bool valida = a[0] == "Valid";
             if (valida && a[1].StartsWith("Microsoft Windows") && p.Alvo.IndexOf(@"\Microsoft\Windows Defender\", StringComparison.OrdinalIgnoreCase) > 0) { fora++; continue; } // o antivírus do Windows
@@ -401,6 +423,7 @@ static partial class Sistema
             itens.Add(i);
         }
         doWindows = fora;
+        itens.AddRange(PartidasLoja());
         return itens;
     }
 
@@ -440,7 +463,7 @@ static partial class Sistema
             for (IntPtr p = dados; ; )
             {
                 IntPtr nome = Marshal.ReadIntPtr(p, 64);
-                if (nome != IntPtr.Zero) lista.Add(new Aberto { Nome = Marshal.PtrToStringUni(nome, Marshal.ReadInt16(p, 56) / 2), Cpu = Marshal.ReadInt64(p, 40) + Marshal.ReadInt64(p, 48), Id = Marshal.ReadInt64(p, 80), Memoria = Marshal.ReadInt64(p, 144) });
+                if (nome != IntPtr.Zero) lista.Add(new Aberto { Nome = Marshal.PtrToStringUni(nome, Marshal.ReadInt16(p, 56) / 2), Cpu = Marshal.ReadInt64(p, 40) + Marshal.ReadInt64(p, 48), Id = Marshal.ReadInt64(p, 80), Memoria = Marshal.ReadInt64(p, 8) }); // sem a parte compartilhada, como no Gerenciador de Tarefas
                 int proximo = Marshal.ReadInt32(p);
                 if (proximo == 0) return lista;
                 p += proximo;
@@ -495,7 +518,7 @@ static partial class Sistema
                 i.Uso = "—";
                 if (i.Exe == null) continue;
                 string nome = Path.GetFileName(i.Exe), fim = i.Exe.Substring(2); // sem "C:"
-                bool loja = i.Extra == "App da Loja"; // o atalho fica em outra pasta
+                bool loja = i.Extra == AppDaLoja; // o atalho fica em outra pasta
                 var meus = abertos.Where(p => p.Nome.Equals(nome, StringComparison.OrdinalIgnoreCase) && (loja || CaminhoAberto(p.Id).EndsWith(fim, StringComparison.OrdinalIgnoreCase))).ToList();
                 if (meus.Count == 0) { i.Uso = "Fechado"; continue; }
                 memoria[i] = meus.Sum(p => p.Memoria);
@@ -530,7 +553,7 @@ static partial class Sistema
 
     public static string RemoverPartidas(List<Item> itens)
     {
-        var avisos = Travas(ref itens, i => i.Trava);
+        var avisos = Travas(ref itens, i => i.Trava ?? (i.Copiar == null ? "é um app da Loja. Desative aqui ou remova em \"Desinstalar apps\"." : null));
         if (itens.Count == 0) return Erros(avisos);
         foreach (var i in itens) i.Copiar(); // sem cópia, nada é removido
         string erro = null;

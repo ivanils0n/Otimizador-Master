@@ -12,17 +12,18 @@ O arquivo não tem assinatura digital, então o Windows pode mostrar um aviso do
 
 **Início**
 - **Visão geral:** as peças do PC e o que dá para melhorar.
-- **Jogo e turbo:** fecha programas, para serviços dispensáveis e libera memória. No modo jogo, abre o jogo com prioridade, na resolução escolhida e em tela cheia (se o jogo permitir). O que foi fechado é fechado de novo se tentar voltar, menos o jogo e o que você marcar. Ao encerrar, a resolução, os serviços e a energia voltam ao que eram.
+- **Jogo e turbo:** fecha programas, para serviços dispensáveis e dá prioridade ao que está em tela cheia. O PC é medido antes e depois, e a diferença aparece na tela: quadros por segundo num jogo simulado, processador, RAM livre e processos. No modo jogo, abre o jogo com prioridade, na placa de vídeo mais forte (em PC com duas), na resolução escolhida e em tela cheia (se o jogo permitir), e segura os atualizadores do Edge, Chrome e Brave. O que foi fechado é fechado de novo se tentar voltar, menos o jogo e o que você marcar. Ao encerrar, a resolução, os serviços e a energia voltam ao que eram.
+- **FPS das partidas:** o modo jogo anota o FPS médio e o pior 1% de cada partida e compara com as que você jogou sem o turbo.
 - **Ícone perto do relógio:** ligue o turbo ou o modo jogo e limpe caches e temporários pelo botão direito, mesmo com o jogo já aberto. O X da janela só a esconde; para fechar, use "Sair".
 
 **Programas**
-- **Aplicativos abertos:** memória e CPU de cada um, para fechar o que não usa.
-- **Iniciar com o Windows:** liga e desliga o que abre junto.
-- **O que abre sozinho:** programas, tarefas e serviços que não são do Windows, com aviso para os suspeitos.
+- **Aplicativos abertos:** memória (a mesma do Gerenciador de Tarefas) e CPU de cada um, para fechar o que não usa.
+- **O que abre sozinho:** programas, apps da Loja, tarefas e serviços que não são do Windows, com o peso de cada um e aviso para os suspeitos.
 - **Desinstalar apps:** remove apps da Loja e abre o desinstalador dos programas comuns.
 
 **Windows**
-- **Recursos do Windows** e **Políticas:** ajustes que podem ser desfeitos.
+- **Ajustes do Windows:** só o que deixa de rodar, baixar ou desenhar algo. Tudo pode ser desfeito.
+- **Políticas:** ajustes avançados do Windows e do Edge, com o que cada um faz, o risco e se o Windows aceitou.
 - **Limpeza:** temporários, caches e logs.
 - **Zona de risco:** ajustes que podem afetar a segurança. Leia o risco antes de aplicar.
 
@@ -35,7 +36,7 @@ O arquivo não tem assinatura digital, então o Windows pode mostrar um aviso do
 > **Aviso:** este programa altera configurações do Windows e é fornecido "como está", sem garantia. Use por sua conta e risco. O autor não se responsabiliza por perda de dados, falhas ou outros danos decorrentes do uso.
 
 - **Salve seu trabalho.** O modo turbo fecha programas, e o modo jogo fecha à força.
-- O modo jogo para a área de trabalho. Para sair, use Alt+Tab até o Otimizador e clique em "Encerrar Modo Turbo". Se a tela não voltar, reinicie o PC.
+- O modo jogo para a área de trabalho. Para sair, passe o mouse no botão translúcido escondido na borda da tela e clique nele (arraste para mudar de lugar; dá para desativar na aba "Jogo e turbo") ou use Alt+Tab até o Otimizador e clique em "Encerrar Modo Turbo". Em jogos em tela cheia exclusiva o botão não aparece. Se a tela não voltar, reinicie o PC.
 - Em computador da empresa, peça autorização à TI.
 - Crie um ponto de restauração antes de mudar políticas ou a Zona de risco.
 - O programa roda como usuário comum e pede administrador só quando precisa.
@@ -49,7 +50,7 @@ As preferências ficam em `%AppData%\Otimizador`.
 Não precisa instalar nada: o compilador já vem com o Windows. No PowerShell, na pasta do projeto:
 
 ```powershell
-& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /optimize+ /codepage:65001 /target:winexe /win32icon:Otimizador.ico /r:System.IO.Compression.dll /out:Otimizador.exe Otimizador.cs Extras.cs Turbo.cs Jogo.cs Prioridade.cs Geral.cs Monitor.cs Temperatura.cs Vigia.cs Tela.cs
+& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /optimize+ /codepage:65001 /target:winexe /win32icon:Otimizador.ico /r:System.IO.Compression.dll /out:Otimizador.exe Otimizador.cs Extras.cs Turbo.cs Jogo.cs Prioridade.cs Geral.cs Monitor.cs Temperatura.cs Vigia.cs Tela.cs Resultado.cs
 ```
 
 O comando dos testes está no início do [`Teste.cs`](Teste.cs).
